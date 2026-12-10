@@ -28,6 +28,8 @@ struct dec {
     drflac *flac;
     drwav wav;
     stb_vorbis *ogg;
+    dec_io io;                        // io.u NULL: a file stb_vorbis opened itself
+    uint8_t *mem;                     // a whole Ogg file read from io (stb_vorbis reads files or memory only)
     float *tmp;                       // BLK frames as decoded (ch channels)
     float b[(BLK + 8) * 2];           // stereo input: 1 frame of history, then the decoded block
     int n, eof;                       // frames in b; the file has ended (3 frames of silence appended)
@@ -101,33 +103,59 @@ long dec_read(dec *d, int16_t *out, long frames) {
     return i;
 }
 
-dec *dec_open(const char *path, int start_s, char *why, int wn) {
-    int kind = dec_kind(path);
-    if (kind == DEC_NONE) { snprintf(why, (size_t)wn, "not an audio file"); return NULL; }
+// the decoders' callbacks (dr_libs: same shape for all three; origin 0 set / 1 current / 2 end)
+static size_t io_read(void *u, void *b, size_t n) { dec *d = u; return d->io.read(d->io.u, b, n); }
+static unsigned io_seek(void *u, int off, int origin) { dec *d = u; return d->io.seek(d->io.u, off, origin) == 0; }
+static unsigned io_tell(void *u, long long *at) { dec *d = u; long long t = d->io.tell(d->io.u); if (t < 0) return 0; *at = t; return 1; }
+
+static size_t f_read(void *u, void *b, size_t n) { return fread(b, 1, n, u); }
+static int f_seek(void *u, long long off, int w) { return fseeko(u, (off_t)off, w == 0 ? SEEK_SET : w == 1 ? SEEK_CUR : SEEK_END); }
+static long long f_tell(void *u) { return (long long)ftello(u); }
+static void f_close(void *u) { fclose(u); }
+
+#define OGG_MAX (64u << 20)   // an Ogg file over HTTP is read whole: bigger ones are refused
+
+static dec *open_any(dec_io io, const char *path, int kind, int start_s, char *why, int wn) {
+    if (kind == DEC_NONE) { snprintf(why, (size_t)wn, "not a format played here"); if (io.close) io.close(io.u); return NULL; }
     dec *d = calloc(1, sizeof *d);
-    if (!d) { snprintf(why, (size_t)wn, "out of memory"); return NULL; }
+    if (!d) { snprintf(why, (size_t)wn, "out of memory"); if (io.close) io.close(io.u); return NULL; }
     d->kind = kind;
+    d->io = io;
     int ok = 0;
     switch (kind) {
     case DEC_MP3:
-        if ((ok = drmp3_init_file(&d->mp3, path, NULL))) { d->rate = d->mp3.sampleRate; d->ch = d->mp3.channels; }
+        if ((ok = drmp3_init(&d->mp3, io_read, (drmp3_seek_proc)io_seek, (drmp3_tell_proc)io_tell, NULL, d, NULL))) { d->rate = d->mp3.sampleRate; d->ch = d->mp3.channels; }
         break;
     case DEC_FLAC:
-        if ((ok = (d->flac = drflac_open_file(path, NULL)) != NULL)) { d->rate = d->flac->sampleRate; d->ch = d->flac->channels; }
+        if ((ok = (d->flac = drflac_open(io_read, (drflac_seek_proc)io_seek, (drflac_tell_proc)io_tell, d, NULL)) != NULL)) { d->rate = d->flac->sampleRate; d->ch = d->flac->channels; }
         break;
     case DEC_WAV:
-        if ((ok = drwav_init_file(&d->wav, path, NULL))) { d->rate = d->wav.sampleRate; d->ch = d->wav.channels; }
+        if ((ok = drwav_init(&d->wav, io_read, (drwav_seek_proc)io_seek, (drwav_tell_proc)io_tell, d, NULL))) { d->rate = d->wav.sampleRate; d->ch = d->wav.channels; }
         break;
     case DEC_OGG: {
         int err = 0;
-        if ((ok = (d->ogg = stb_vorbis_open_filename(path, &err, NULL)) != NULL)) {
+        if (path) d->ogg = stb_vorbis_open_filename(path, &err, NULL);
+        else {
+            size_t cap = 1 << 20, n = 0;
+            d->mem = malloc(cap);
+            for (size_t k; d->mem && (k = io.read(io.u, d->mem + n, cap - n)) > 0; ) {
+                n += k;
+                if (n == cap) {
+                    uint8_t *m = cap < OGG_MAX ? realloc(d->mem, cap * 2) : NULL;
+                    if (!m) { free(d->mem); d->mem = NULL; break; }
+                    d->mem = m; cap *= 2;
+                }
+            }
+            if (d->mem && n) d->ogg = stb_vorbis_open_memory(d->mem, (int)n, &err, NULL);
+        }
+        if ((ok = d->ogg != NULL)) {
             stb_vorbis_info vi = stb_vorbis_get_info(d->ogg);
             d->rate = vi.sample_rate; d->ch = (unsigned)vi.channels;
         }
         break;
     }
     }
-    if (!ok) { snprintf(why, (size_t)wn, "cannot read it as %s", kind_name(kind)); free(d); return NULL; }
+    if (!ok) { snprintf(why, (size_t)wn, "cannot read it as %s", kind_name(kind)); d->kind = DEC_NONE; dec_close(d); return NULL; }
     if (!d->rate || !d->ch || d->ch > 8 || d->rate > 384000 || !(d->tmp = malloc((size_t)BLK * d->ch * sizeof(float)))) {
         snprintf(why, (size_t)wn, "unsupported %s: %u Hz, %u channels", kind_name(kind), d->rate, d->ch);
         d->tmp = NULL;
@@ -148,6 +176,14 @@ dec *dec_open(const char *path, int start_s, char *why, int wn) {
     d->ph = 1;
     return d;
 }
+dec *dec_open(const char *path, int start_s, char *why, int wn) {
+    int kind = dec_kind(path);
+    FILE *f = kind == DEC_NONE || kind == DEC_OGG ? NULL : fopen(path, "rb");
+    if (kind != DEC_NONE && kind != DEC_OGG && !f) { snprintf(why, (size_t)wn, "cannot open the file"); return NULL; }
+    dec_io io = { f, f_read, f_seek, f_tell, f ? f_close : NULL };
+    return open_any(io, path, kind, start_s, why, wn);
+}
+dec *dec_open_io(dec_io io, int kind, int start_s, char *why, int wn) { return open_any(io, NULL, kind, start_s, why, wn); }
 
 void dec_info(dec *d, char *out, int n) { snprintf(out, (size_t)n, "%s %u Hz %u ch", kind_name(d->kind), d->rate, d->ch); }
 
@@ -159,6 +195,8 @@ void dec_close(dec *d) {
     case DEC_WAV:  if (d->rate) drwav_uninit(&d->wav); break;
     case DEC_OGG:  if (d->ogg) stb_vorbis_close(d->ogg); break;
     }
+    if (d->io.close) d->io.close(d->io.u);
+    free(d->mem);
     free(d->tmp);
     free(d);
 }

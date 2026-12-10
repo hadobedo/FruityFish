@@ -1,4 +1,4 @@
-// json.h - just enough JSON for Jellyfin's item lists.
+// json.h - just enough JSON for Jellyfin's item lists and Plex's MediaContainers.
 // Copyright (C) 2026 hadobedo. GPL-3.0-or-later (see LICENSE).
 #pragma once
 #include <stddef.h>
@@ -13,3 +13,9 @@ const char *json_field(const char *p, const char *name);
 // Id / AlbumId / Name / AlbumArtist (else Artists[0]) / RunTimeTicks filled in. cb returns nonzero to stop.
 // Returns the number of objects seen, -1 if there is no such array.
 int json_items(const char *json, int bare, int (*cb)(const jf_item *, void *), void *ud);
+
+const char *json_skip(const char *p);                                // past the value at p, NULL if malformed
+const char *json_next(const char **it);                              // *it at '[': each element in turn, then NULL
+const char *json_path(const char *p, const char *a, const char *b);  // p.a(.b), NULL if missing
+long long   json_num(const char *p);                                 // a number (or a numeric string), 0 if none
+const char *json_get(const char *obj, const char *name, char *out, size_t n);   // a string member, "" if none

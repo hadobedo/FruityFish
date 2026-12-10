@@ -58,7 +58,7 @@ const char *json_str(const char *p, char *out, size_t n) {
     return p + 1;
 }
 
-static const char *skip(const char *p) {
+const char *json_skip(const char *p) {
     p = ws(p);
     if (*p == '"') return json_str(p, NULL, 0);
     if (*p == '{' || *p == '[') {
@@ -84,7 +84,7 @@ const char *json_field(const char *p, const char *name) {
         if (!p || *(p = ws(p)) != ':') return NULL;
         p = ws(p + 1);
         if (!strcmp(key, name)) return p;
-        p = skip(p);
+        p = json_skip(p);
         if (!p || *(p = ws(p)) != ',') return NULL;
         p++;
     }
@@ -105,7 +105,7 @@ int json_items(const char *json, int bare, int (*cb)(const jf_item *, void *), v
         p = ws(p);
         if (!*p || *p == ']') break;
         if (*p == ',') { p++; continue; }
-        if (*p != '{') { if (!(p = skip(p))) break; continue; }
+        if (*p != '{') { if (!(p = json_skip(p))) break; continue; }
         p++;
         jf_item it;
         char first_artist[160] = "";
@@ -124,13 +124,13 @@ int json_items(const char *json, int bare, int (*cb)(const jf_item *, void *), v
             else if (*v == '"' && !strcmp(k, "Name")) p = json_str(v, it.name, sizeof it.name);
             else if (*v == '"' && !strcmp(k, "AlbumArtist")) p = json_str(v, it.artist, sizeof it.artist);
             else if (*v == '"' && !strcmp(k, "Album")) p = json_str(v, it.album, sizeof it.album);
-            else if (*v >= '0' && *v <= '9' && !strcmp(k, "IndexNumber")) { it.track_no = atoi(v); p = skip(v); }
-            else if (*v >= '0' && *v <= '9' && !strcmp(k, "RunTimeTicks")) { it.secs = (int)(strtoll(v, NULL, 10) / 10000000); p = skip(v); }
+            else if (*v >= '0' && *v <= '9' && !strcmp(k, "IndexNumber")) { it.track_no = atoi(v); p = json_skip(v); }
+            else if (*v >= '0' && *v <= '9' && !strcmp(k, "RunTimeTicks")) { it.secs = (int)(strtoll(v, NULL, 10) / 10000000); p = json_skip(v); }
             else if (*v == '[' && !strcmp(k, "Artists")) {
                 const char *a = ws(v + 1);
                 if (*a == '"') json_str(a, first_artist, sizeof first_artist);
-                p = skip(v);
-            } else p = skip(v);
+                p = json_skip(v);
+            } else p = json_skip(v);
             if (!p) return count;
         }
         if (!it.artist[0]) memcpy(it.artist, first_artist, sizeof it.artist);
@@ -138,4 +138,30 @@ int json_items(const char *json, int bare, int (*cb)(const jf_item *, void *), v
         if (it.id[0] && cb && cb(&it, ud)) break;
     }
     return count;
+}
+
+const char *json_next(const char **it) {
+    const char *p = ws(*it);
+    if (*p == '[' || *p == ',') p = ws(p + 1);
+    if (!*p || *p == ']') return NULL;
+    const char *e = p;
+    if (!(*it = json_skip(e))) *it = "";
+    return e;
+}
+const char *json_path(const char *p, const char *a, const char *b) {
+    if (p && a) p = json_field(p, a);
+    if (p && b) p = json_field(p, b);
+    return p;
+}
+long long json_num(const char *p) {   // a number, or a number in a string ("123")
+    if (!p) return 0;
+    p = ws(p);
+    if (*p == '"') p++;
+    return strtoll(p, NULL, 10);
+}
+const char *json_get(const char *obj, const char *name, char *out, size_t n) {   // a string member into out ("" if none)
+    const char *v = obj ? json_field(obj, name) : NULL;
+    if (n) out[0] = 0;
+    if (v && *(v = ws(v)) == '"') json_str(v, out, n);
+    return out;
 }

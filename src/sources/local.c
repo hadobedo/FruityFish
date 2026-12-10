@@ -202,4 +202,4 @@ static uint8_t *l_cover(const char *key, const char *album_key, size_t *len) {
     return rank < 99 ? read_file(best, len) : NULL;
 }
 
-const source src_local = { "local", "Local files", l_load, l_status, l_open, l_read, l_info, l_close, l_cover };
+const source src_local = { "local", "Local files", l_load, l_status, l_open, l_read, l_info, l_close, l_cover, NULL };

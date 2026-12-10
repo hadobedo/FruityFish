@@ -32,6 +32,9 @@ typedef struct source {
     void (*close)(void *h);
     // The track's picture, else its album's, as JPEG / PNG bytes (malloc'd; NULL = none). Runs in the cover thread.
     uint8_t *(*cover)(const char *key, const char *album_key, size_t *len);
+    // Optional (NULL): the source's own commands, "srcctl <id> <cmd>" on the control port (Plex: "pin", "poll").
+    // The reply goes in out; returns nonzero when the library should be loaded again.
+    int (*ctl)(const char *cmd, char *out, int n);
 } source;
 
 extern const source src_jellyfin, src_local, src_plex;

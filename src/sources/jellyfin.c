@@ -43,4 +43,4 @@ static uint8_t *jf_cover(const char *key, const char *album_key, size_t *len) {
     return b;
 }
 
-const source src_jellyfin = { "jellyfin", "Jellyfin", jf_load, jf_status, jf_open, jf_read, jf_info, jf_close, jf_cover };
+const source src_jellyfin = { "jellyfin", "Jellyfin", jf_load, jf_status, jf_open, jf_read, jf_info, jf_close, jf_cover, NULL };

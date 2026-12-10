@@ -627,8 +627,14 @@ static int poll_cmd(void) {
         while (n && (c[n - 1] == '\n' || c[n - 1] == '\r')) c[--n] = 0;
         if (strncmp(c, "np", 2) && strncmp(c, "status", 6) && strncmp(c, "spk", 3) && strncmp(c, "gs", 2) && strcmp(c, "jf") && strcmp(c, "src") && strcmp(c, "stations")) L("ctl: %s", c);
         char a[1400];
-        int m = -1;
+        int m = -1, then_reload = 0;
         if (!strcmp(c, "jf")) m = snprintf(a, sizeof a, "%s", jf_status());
+        else if (!strncmp(c, "srcctl ", 7)) {   // a source's own command: "srcctl plex pin" (see sources/source.h)
+            const char *id = c + 7, *sp = strchr(id, ' ');
+            const source *x = sp ? src_by_id(id, (size_t)(sp - id)) : NULL;
+            if (!x || !x->ctl) m = snprintf(a, sizeof a, "err source");
+            else { a[0] = 0; then_reload = x->ctl(sp + 1, a, (int)sizeof a); m = (int)strlen(a); L("%s: %s", x->id, a); }
+        }
         else if (!strcmp(c, "src")) {   // "<id>\t<on 0/1>\t<tracks, -1 = none>\t<status>" per source, one per line
             m = 0;
             for (int i = 0; g_sources[i] && m < (int)sizeof a; i++)
@@ -694,6 +700,7 @@ static int poll_cmd(void) {
             if (m > (int)sizeof a - 1) m = (int)sizeof a - 1;
             sendto(g_ctl, a, (size_t)m, 0, (struct sockaddr *)&from, fl);
             fl = sizeof from;
+            if (then_reload) r = do_cmd("reload");
             continue;
         }
         r = do_cmd(c);

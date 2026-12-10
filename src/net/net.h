@@ -14,7 +14,7 @@ extern char net_why[96];   // the last failure's library codes (for the log; sha
 int net_get(const char *url, const char *headers, uint8_t **out, size_t *n, size_t max, volatile uint32_t *got);
 int net_post(const char *url, const char *headers, const char *body, uint8_t **out, size_t max);
 
-// Streaming GET. net_open returns 0 and *s, or > 0 (HTTP status) / < 0 (NET_E*).
+// Streaming GET. net_open returns 0 and *s (any 2xx: 206 for a Range header), or > 0 (HTTP status) / < 0 (NET_E*).
 typedef struct net_stream net_stream;
 int  net_open(const char *url, const char *headers, net_stream **s);
 long net_read(net_stream *s, void *buf, size_t n);   // > 0 bytes, 0 at the end, < 0 error

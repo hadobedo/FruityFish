@@ -99,7 +99,7 @@ static int open_request(const char *url, const char *headers, const char *body, 
     if (!e) e = sceHttpSendRequest(req, body, body_len);
     if (e) { int en = 0; uint32_t det = 0; sceHttpsGetSslError(req, &en, &det); if (!net_why[0]) snprintf(net_why, sizeof net_why, "send %x (ssl %x %x)", e, en, det); }
     else if ((e = sceHttpGetStatusCode(req, &status))) snprintf(net_why, sizeof net_why, "status %x", e);
-    else if (status != 200) r = status;
+    else if (status < 200 || status > 299) r = status;   // (201: plex.tv made a PIN; 206: a Range request)
     else {
         net_stream *s = malloc(sizeof *s);
         if (s) {
