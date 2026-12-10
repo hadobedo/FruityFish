@@ -1,6 +1,6 @@
 # Control protocol
 
-The interface the FruityFish phone app (`phone/app.c`, slug `fruityfish`) uses. FruityFish keeps it byte for byte
+The interface the FruityMusic phone app (`phone/app.c`, slug `fruitymusic`) uses. FruityMusic keeps it byte for byte
 compatible with the GTA6-FM-jellyfin radio it replaces.
 
 ## Transport
@@ -10,7 +10,7 @@ compatible with the GTA6-FM-jellyfin radio it replaces.
 - One command per datagram, no terminator needed (trailing `\r` / `\n` are stripped). Max 127 bytes, except `login` below.
 - Commands are matched by **prefix** (`next`, `nextxyz` and `next 3` are all `next`).
 - Queries are answered with one datagram to the sender's address and port. Other commands get no reply.
-- **File fallback:** `/data/fruityfish/cmd.txt`, checked every 0.5 s. Its first line is run as one command, then the
+- **File fallback:** `/data/fruitymusic/cmd.txt`, checked every 0.5 s. Its first line is run as one command, then the
   file is deleted. Queries in it get no reply.
 - **Single instance:** UDP `127.0.0.1:9118`. A copy that can't bind it posts a notification and exits.
 
@@ -80,11 +80,11 @@ Send `login` from `127.0.0.1` with literal tabs between fields. URL, username an
 and 511 UTF-8 bytes respectively. Use `jf` to check the result after the server and library have responded. The
 command is accepted over UDP only.
 
-## Files (`/data/fruityfish/`)
+## Files (`/data/fruitymusic/`)
 
 | File | |
 |---|---|
-| `jellyfin.txt` | `url=`, `username=` and `password=` for initial sign-in. FruityFish saves `token=` and removes `password=` after authentication. API key setup still uses `api_key=` and optional `user=`. Library filters are `playlist=`, `parent_id=`, `genre=` and `limit=`. |
+| `jellyfin.txt` | `url=`, `username=` and `password=` for initial sign-in. FruityMusic saves `token=` and removes `password=` after authentication. API key setup still uses `api_key=` and optional `user=`. Library filters are `playlist=`, `parent_id=`, `genre=` and `limit=`. |
 | `plex.txt` | `url=`, `token=`, `client=` (this console's Plex client id), `server=`, `section=` (one library by name or key), `limit=` |
 | `music/` | local files (MP3, FLAC, WAV, Ogg), any depth. Also read: `/mnt/usb0..7/music/`, `/mnt/usb0..7/radio/`, `/data/gta6-fm/` (top folder only) |
 | `radio.txt` | `sources=` (enabled sources in library order, default `jellyfin,plex,local`), `shuffle=`, `track_notify=`, `station=vault\|tuned` (template written if missing; old keys tolerated) |
@@ -94,10 +94,10 @@ command is accepted over UDP only.
 | sources page | `http://127.0.0.1:9114/` (loopback only): a card per source. `GET /src` = the `src` reply; `POST /toggle` (`id=`, `on=`); `POST /login` (Jellyfin `url=`, `user=`, `pass=`); `POST /plex/login` (`url=`, `token=`); `POST /plex/pin\|poll\|forget` = the `srcctl plex` replies; `POST /rescan`; `GET /status` = `wait` or the last sign-in's result. Opened in the PS5 browser by the phone app |
 | `vault_icon.bin` | the game's own wheel icon (64 KB BC7), saved the first time, restored on `stop` |
 
-FruitBasket installs the ELF itself as `/data/fruitbasket/apps/fruityfish_radio/app.elf` (slug `fruityfish_radio`, started once
-per game process). FruityFish does not write to that folder.
+FruitBasket installs the ELF itself as `/data/fruitbasket/apps/fruitymusic_radio/app.elf` (slug `fruitymusic_radio`, started once
+per game process). FruityMusic does not write to that folder.
 
-## Cover art on the FruityFish card
+## Cover art on the FruityMusic card
 
-The FruityFish card shows the game texture `audio_mix_the_vault`. FruityFish paints each track's cover into that texture
+The FruityMusic card shows the game texture `audio_mix_the_vault`. FruityMusic paints each track's cover into that texture
 (BC7, 256x256), so the card and the radio wheel show the same picture. There is no file involved.

@@ -18,6 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <ps5/kernel.h>
+#include "../config.h"
 #include "passthru.h"
 #include "game.h"
 
@@ -417,7 +418,7 @@ static void mix_out(int ti) {
     if (g_pcn >= 0) {
         long c = k < PC_FR - g_pcn ? k : PC_FR - g_pcn; memcpy(g_pc[1] + 2 * g_pcn, out, (size_t)c * 4); g_pcn += c;
         if (g_pcn >= PC_FR) {
-            pc_wav("/data/fruityfish/pc_master.wav", g_pc[0]); pc_wav("/data/fruityfish/pc_mix.wav", g_pc[1]);
+            pc_wav(DATA_DIR "/pc_master.wav", g_pc[0]); pc_wav(DATA_DIR "/pc_mix.wav", g_pc[1]);
             if (g_log) g_log("passthru: pcap written: master switches %u, ticks with another stream mixed %u, trims %u", g_pc_sw, g_pc_mem, g_pc_trim);
             g_pcn = -1;
         }

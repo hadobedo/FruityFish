@@ -1,22 +1,22 @@
-// FruityFish - build-wide names, paths and ports. Every user-visible name comes from APP_NAME.
+// FruityMusic (was FruityFish) - build-wide names, paths and ports. Every user-visible name comes from APP_NAME.
 // Copyright (C) 2026 hadobedo. GPL-3.0-or-later (see LICENSE).
 #pragma once
 
 #ifndef APP_NAME
-#define APP_NAME "FruityFish"          // the Makefile passes -DAPP_NAME from its APP_NAME variable
+#define APP_NAME "FruityMusic"          // the Makefile passes -DAPP_NAME from its APP_NAME variable
 #endif
-#define APP_VERSION "0.1"
+#define APP_VERSION "0.2"
 
-// Console paths. FruitBasket installs the ELF to /data/fruitbasket/apps/fruityfish_radio/. The data folder was
-// /data/gta6-fm before 0.1 (the radio this payload replaces): moved here at start (OLD_DATA_DIR).
-#define DATA_DIR      "/data/fruityfish"
-#define OLD_DATA_DIR  "/data/gta6-fm"
+// Console paths. FruitBasket installs the ELF to /data/fruitbasket/apps/fruitymusic_radio/. The data folder was
+// /data/fruityfish in 0.1 and /data/gta6-fm before it: the first one found is moved here at start (OLD_DATA_DIRS).
+#define DATA_DIR      "/data/fruitymusic"
+#define OLD_DATA_DIRS { "/data/fruityfish", "/data/gta6-fm" }
 #define CFG_RADIO     DATA_DIR "/radio.txt"      // shuffle=, track_notify=, ...
 #define CFG_JELLYFIN  DATA_DIR "/jellyfin.txt"   // url=, api_key=, user=, playlist=, parent_id=, genre=, limit=
 #define LOG_FILE      DATA_DIR "/radio.log"
 #define NOWPLAYING    DATA_DIR "/nowplaying.txt"
 #define CMD_FILE      DATA_DIR "/cmd.txt"        // one command, read and deleted every 0.5 s
-#define FB_STOP       "/data/fruitbasket/apps/fruityfish_radio/stop"   // FruitBasket's uninstall: stop cleanly (as "stop")
+#define FB_STOP       "/data/fruitbasket/apps/fruitymusic_radio/stop"   // FruitBasket's uninstall: stop cleanly (as "stop")
 #define ICON_BACKUP   DATA_DIR "/vault_icon.bin" // the game's own wheel icon (64 KB BC7), restored on stop
 #define LABEL_STATE   DATA_DIR "/label.txt"      // pid, text object, its own string pointer (restore after a crash)
 

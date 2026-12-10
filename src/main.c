@@ -1028,7 +1028,10 @@ void kwrap_enable(void);
 
 int main(void) {
     kwrap_enable();
-    { struct stat st; if (stat(DATA_DIR, &st) && !stat(OLD_DATA_DIR, &st)) rename(OLD_DATA_DIR, DATA_DIR); }   // (settings from before 0.1)
+    {   // settings from 0.1 (/data/fruityfish) or before (/data/gta6-fm)
+        static const char *const old[] = OLD_DATA_DIRS; struct stat st;
+        for (int k = 0; k < 2 && stat(DATA_DIR, &st); k++) if (!stat(old[k], &st)) rename(old[k], DATA_DIR);
+    }
     mkdir(DATA_DIR, 0777);
     g_start = now_s();
 
@@ -1080,7 +1083,7 @@ int main(void) {
     }
     // nothing written to the game while it loads (2026-12-09: a console crash 4 s after attaching on the loading
     // screen): wait until it has run attach_after seconds (radio.txt; it loads into the world well before). A game
-    // already running that long (FruityFish started mid-game) is attached at once.
+    // already running that long (FruityMusic started mid-game) is attached at once.
     double age = game_age();
     if (age >= 0 && age < g_attach_after) {
         L("game: started %.0f s ago, attaching at %d s (attach_after)", age, g_attach_after);

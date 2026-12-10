@@ -51,7 +51,7 @@ static int net_init(void) {
     pthread_mutex_lock(&g_init);
     if (g_tmpl < 0) {
         int r = sceNetInit();
-        int pool = sceNetPoolCreate("fruityfish", 128 * 1024, 0);
+        int pool = sceNetPoolCreate("fruitymusic", 128 * 1024, 0);
         int ssl = pool < 0 ? -1 : sceSslInit(256 * 1024);
         int http = ssl < 0 ? -1 : sceHttpInit(pool, ssl, 256 * 1024);
         g_tmpl = http < 0 ? -1 : sceHttpCreateTemplate(http, APP_NAME "/" APP_VERSION, 2, 1);

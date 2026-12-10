@@ -23,7 +23,7 @@
 #include "../net/net.h"
 #include "../config.h"
 
-#define CLIENT_AUTH "MediaBrowser Client=\"" APP_NAME "\", Device=\"PS5\", DeviceId=\"" APP_NAME "-ps5\", Version=\"" APP_VERSION "\""
+#define CLIENT_AUTH "MediaBrowser Client=\"" APP_NAME "\", Device=\"PS5\", DeviceId=\"FruityFish-ps5\", Version=\"" APP_VERSION "\""
 #define HEADER_SIZE 512
 
 struct config {

@@ -1,7 +1,7 @@
-# FruityFish - PS5 payload. `make` -> fruityfish.elf, `make release` -> release/fruityfish.elf.
+# FruityMusic - PS5 payload. `make` -> fruitymusic.elf, `make release` -> release/fruitymusic.elf.
 # The two names below are the only place the product name lives (APP_NAME reaches the code as -DAPP_NAME).
-NAME     ?= fruityfish
-APP_NAME ?= FruityFish
+NAME     ?= fruitymusic
+APP_NAME ?= FruityMusic
 
 # PS5 payload SDK: $(PS5_PAYLOAD_SDK), else the first of these that exists
 SDK     ?= $(or $(PS5_PAYLOAD_SDK),$(firstword $(wildcard $(HOME)/.local/opt/ps5-payload-sdk /opt/ps5-payload-sdk)))
