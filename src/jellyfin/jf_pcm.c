@@ -36,9 +36,9 @@ static int read_full(net_stream *s, uint8_t *b, int n) {
     return 0;
 }
 
-jf_pcm *jf_pcm_open(const char *id, int rate, char *why, int wn) {
+jf_pcm *jf_pcm_open(const char *id, int rate, int start_s, char *why, int wn) {
     char url[1024];
-    jf_audio_wav_url(id, rate, url, sizeof url);
+    jf_audio_wav_url(id, rate, start_s, url, sizeof url);
     net_stream *s;
     int r = net_open(url, jf_headers(), &s);
     if (r) { snprintf(why, (size_t)wn, "HTTP %d %s", r, net_why); return NULL; }

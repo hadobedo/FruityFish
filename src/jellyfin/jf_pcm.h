@@ -5,7 +5,7 @@
 
 typedef struct jf_pcm jf_pcm;
 // Opens item id as 16-bit WAV. On failure returns NULL and a reason in why.
-jf_pcm *jf_pcm_open(const char *id, int rate, char *why, int wn);
+jf_pcm *jf_pcm_open(const char *id, int rate, int start_s, char *why, int wn);   // start_s: seconds in
 // Up to `frames` interleaved stereo int16 frames at `rate` (whatever the server sent: resampled / upmixed here).
 // > 0 frames, 0 at the end of the track, < 0 on a network error.
 long jf_pcm_read(jf_pcm *p, int16_t *out, long frames);

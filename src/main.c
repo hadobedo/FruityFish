@@ -16,6 +16,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <fcntl.h>
 
 #include "config.h"
 #include "jellyfin/jf.h"
@@ -23,6 +25,8 @@
 #include "radio/cover.h"
 #include "radio/game.h"
 #include "radio/passthru.h"
+#include "spk/proto.h"
+#include "spk/spk.h"
 
 #define MAXT  4096                  // tracks
 #define MAXQ  64                    // play queue
@@ -61,6 +65,21 @@ static void notify(const char *fmt, ...) {
 
 // ---------------- settings (radio.txt) ----------------
 static int g_shuffle = 1, g_volume = 35, g_mode_car = 1, g_track_notify, g_station_mode = 1, g_attach_after = 60;
+static int g_pocket;   // the phone shows the game station the car plays (pocket radio)
+static int g_foot = 1, g_foot_out = SPK_TV, g_pad_car, g_foot_vol = 60, g_sync_ms, g_car_lead = -30, g_our_lead = 0;   // the speaker service (spk/)
+// car_lead_ms / our_lead_ms: measured by ear in the car (controller vs the car radio): all stations / ours on top
+// Its volume follows VI-Patch's Radio Volume row (0..10, /data/vi-patch/radiovol.txt) when VI-Patch is there; foot_volume
+// is a trim on top (60: the game's radio plays our PCM quieter than full scale, so 10 here sounds like the car radio).
+static int g_radiovol = -1;   // VI-Patch's row, -1 = no file
+static int spk_volume(void) { return g_radiovol < 0 ? g_foot_vol : g_foot_vol * g_radiovol / 10; }
+static void read_radiovol(void) {
+    FILE *f = fopen("/data/vi-patch/radiovol.txt", "r"); int v = -1;
+    if (f) { if (fscanf(f, "%d", &v) != 1) v = -1; fclose(f); }
+    if (v > 10) v = 10; if (v < -1) v = -1;
+    if (v != g_radiovol) { g_radiovol = v; if (v >= 0) L("speaker: VI-Patch radio volume %d / 10", v); }
+}
+static int out_of(const char *v) { return !strncmp(v, "both", 4) ? SPK_TV | SPK_PAD : !strncmp(v, "pad", 3) ? SPK_PAD : SPK_TV; }
+static const char *out_name(int o) { return o == (SPK_TV | SPK_PAD) ? "both" : o == SPK_PAD ? "pad" : "tv"; }
 static void load_settings(void) {
     FILE *f = fopen(CFG_RADIO, "r");
     if (!f) {
@@ -70,12 +89,16 @@ static void load_settings(void) {
                   "# track_notify=1: a notification for every song\n"
                   "track_notify=0\n"
                   "# station=vault: " APP_NAME " is its own station on the wheel (The Vault's slot); tuned: plays over any station\n"
-                  "station=vault\n", f);
+                  "station=vault\n"
+                  "# foot=1: keep playing on foot (without the game's headphones), through foot_out: tv, pad (the controller\n"
+                  "# speaker) or both. pad_car=1: the controller speaker also plays in the car, 2: only it (the TV silent). foot_volume: 0..100\n"
+                  "# sync_ms: lines the controller up with the TV: < 0 holds the controller back (a TV on Bluetooth speakers is late),\n# > 0 holds the TV back (on foot, TV + Controller)\n"
+                  "foot=1\nfoot_out=tv\npad_car=0\nfoot_volume=60\nsync_ms=0\npocket=1\n", f);
             fclose(f);
         }
         return;
     }
-    char l[128];
+    char l[128]; int has_pocket = 0;
     while (fgets(l, sizeof l, f)) {   // also read: the old player's volume= / mode= (kept for "status"; no effect)
         if (!strncmp(l, "shuffle=", 8)) g_shuffle = atoi(l + 8) != 0;
         else if (!strncmp(l, "volume=", 7)) g_volume = atoi(l + 7);
@@ -83,22 +106,33 @@ static void load_settings(void) {
         else if (!strncmp(l, "track_notify=", 13)) g_track_notify = atoi(l + 13) != 0;
         else if (!strncmp(l, "attach_after=", 13)) g_attach_after = atoi(l + 13);
         else if (!strncmp(l, "station=", 8)) g_station_mode = strncmp(l + 8, "tuned", 5) != 0;
+        else if (!strncmp(l, "foot=", 5)) g_foot = atoi(l + 5) != 0;
+        else if (!strncmp(l, "foot_out=", 9)) g_foot_out = out_of(l + 9);
+        else if (!strncmp(l, "pad_car=", 8)) { g_pad_car = atoi(l + 8); if (g_pad_car < 0 || g_pad_car > 2) g_pad_car = 1; }
+        else if (!strncmp(l, "pocket=", 7)) { g_pocket = atoi(l + 7) != 0; has_pocket = 1; }
+        else if (!strncmp(l, "sync_ms=", 8)) g_sync_ms = atoi(l + 8);
+        else if (!strncmp(l, "car_lead_ms=", 12)) g_car_lead = atoi(l + 12);
+        else if (!strncmp(l, "our_lead_ms=", 12)) g_our_lead = atoi(l + 12);
+        else if (!strncmp(l, "foot_volume=", 12)) { g_foot_vol = atoi(l + 12); if (g_foot_vol < 0) g_foot_vol = 0; if (g_foot_vol > 100) g_foot_vol = 100; }
     }
+    if (has_pocket) g_foot = g_pocket;   // one switch (pocket radio): the newer key wins
     fclose(f);
 }
-static void save_shuffle(void) {   // rewrites the shuffle= line, keeps the rest
+static void save_setting(const char *key, const char *val) {   // rewrites the key= line, keeps the rest
     FILE *f = fopen(CFG_RADIO, "r");
     if (!f) return;
     static char buf[8192];
-    size_t n = 0; char l[256]; int found = 0;
-    while (fgets(l, sizeof l, f) && n + strlen(l) + 16 < sizeof buf) {
-        if (!strncmp(l, "shuffle=", 8)) { n += (size_t)snprintf(buf + n, sizeof buf - n, "shuffle=%d\n", g_shuffle); found = 1; }
+    size_t n = 0, kl = strlen(key); char l[256]; int found = 0;
+    while (fgets(l, sizeof l, f) && n + strlen(l) + 64 < sizeof buf) {
+        if (!strncmp(l, key, kl) && l[kl] == '=') { n += (size_t)snprintf(buf + n, sizeof buf - n, "%s=%s\n", key, val); found = 1; }
         else { memcpy(buf + n, l, strlen(l)); n += strlen(l); }
     }
     fclose(f);
-    if (!found) n += (size_t)snprintf(buf + n, sizeof buf - n, "shuffle=%d\n", g_shuffle);
+    if (!found) n += (size_t)snprintf(buf + n, sizeof buf - n, "%s=%s\n", key, val);
     if ((f = fopen(CFG_RADIO, "w"))) { fwrite(buf, 1, n, f); fclose(f); }
 }
+static void save_shuffle(void) { save_setting("shuffle", g_shuffle ? "1" : "0"); }
+static void apply_spk(void) { spk_set(g_foot, g_foot_out, g_pad_car, spk_volume(), g_sync_ms); spk_carlead(g_car_lead); spk_ourlead(g_our_lead); }
 
 // ---------------- the library ----------------
 struct track { char id[40], album[40]; char *label; int secs; };   // label: "Artist - Title"
@@ -123,12 +157,12 @@ static int add_cb(const jf_item *it, void *ud) {
     return 0;
 }
 // the track list from the server into out; returns the count, or -1 (not configured / failed)
-static int load_library(struct track *out) {
-    int r = jf_config_load(CFG_JELLYFIN, L);
-    if (r <= 0) return -1;
-    if (jf_connect()) return -1;
+static int load_library(struct track *out, const char *login) {
     struct load_ctx c = { out, 0, MAXT };
-    if (jf_list_audio(add_cb, &c, MAXT) < 0) return -1;
+    if (jf_load_library(CFG_JELLYFIN, L, login, add_cb, &c, MAXT) < 0) {
+        for (int i = 0; i < c.n; i++) free(out[i].label);
+        return -1;
+    }
     L("jellyfin: %d tracks", c.n);
     return c.n;
 }
@@ -154,20 +188,25 @@ static void toggle_shuffle(void) {
 }
 // "reload": the library again; the playing track and the queue are kept (matched by item id). Old labels are
 // leaked on purpose: a reply may be using one. Returns 0 ok.
-static int reload_library(void) {
+static int reload_library(const char *login) {
     struct track *nt = calloc(MAXT, sizeof *nt);
-    if (!nt) return -1;
-    int n = load_library(nt);
-    if (n <= 0) { free(nt); notify("%s: refresh failed (see radio.log)", APP_NAME); return -1; }
+    if (!nt) return jf_error("out of memory loading the Jellyfin library");
+    int n = load_library(nt, login);
+    if (n < 0) { free(nt); if (!login) notify("%s: refresh failed (see radio.log)", APP_NAME); return -1; }
     int map_cur = -1;
-    #define REMAP(i) do { int o_ = (i), r_ = -1; if (o_ >= 0 && o_ < g_nt) for (int k_ = 0; k_ < n; k_++) \
-        if (!strcmp(nt[k_].id, g_t[o_].id)) { r_ = k_; break; } (i) = r_; } while (0)
-    map_cur = g_cur; REMAP(map_cur);
-    int q = 0;
-    for (int k = 0; k < g_nq; k++) { int i = g_q[k]; REMAP(i); if (i >= 0) g_q[q++] = i; }
-    g_nq = q;
-    if (g_override >= 0) REMAP(g_override);
-    #undef REMAP
+    if (login || !n) {
+        g_cur = g_pos = g_nq = 0;
+        g_override = -1;
+    } else {
+        #define REMAP(i) do { int o_ = (i), r_ = -1; if (o_ >= 0 && o_ < g_nt) for (int k_ = 0; k_ < n; k_++) \
+            if (!strcmp(nt[k_].id, g_t[o_].id)) { r_ = k_; break; } (i) = r_; } while (0)
+        map_cur = g_cur; REMAP(map_cur);
+        int q = 0;
+        for (int k = 0; k < g_nq; k++) { int i = g_q[k]; REMAP(i); if (i >= 0) g_q[q++] = i; }
+        g_nq = q;
+        if (g_override >= 0) REMAP(g_override);
+        #undef REMAP
+    }
     struct track *old = g_t;
     int was = g_nt;
     g_t = nt; g_nt = n; g_jf_ok = 1;
@@ -184,6 +223,8 @@ static int reload_library(void) {
 static long long g_outf;            // frames handed to the radio for this track
 static long g_lastq;                // frames still queued at the last check
 static int g_user_pause, g_paused, g_active, g_game_ok;
+static int g_heard = 1;              // the queue drains: someone plays it (else: another station, radio off, the pause menu)
+static const char *state_str(void) { return g_paused ? "paused" : g_heard ? "playing" : "idle"; }
 static char g_title[330];
 static uint64_t g_station;
 static int g_cover;
@@ -246,6 +287,29 @@ static int do_cmd(const char *c) {
         return C_NONE;
     }
     if (!strncmp(c, "shuffle", 7)) { toggle_shuffle(); return C_NONE; }
+    if (!strncmp(c, "footout", 7) || !strncmp(c, "footvol", 7) || !strncmp(c, "foot", 4) || !strncmp(c, "padcar", 6) || !strncmp(c, "sync", 4) || !strncmp(c, "carlead", 7) || !strncmp(c, "ourlead", 7)) {
+        char v[16];
+        if (!strncmp(c, "ourlead", 7)) { g_our_lead = atoi(c + 7); if (g_our_lead > 300) g_our_lead = 300; if (g_our_lead < -300) g_our_lead = -300;
+                                          snprintf(v, sizeof v, "%d", g_our_lead); save_setting("our_lead_ms", v); }
+        else if (!strncmp(c, "carlead", 7)) { g_car_lead = atoi(c + 7); if (g_car_lead > 300) g_car_lead = 300; if (g_car_lead < -300) g_car_lead = -300;
+                                          snprintf(v, sizeof v, "%d", g_car_lead); save_setting("car_lead_ms", v); }
+        else if (!strncmp(c, "sync", 4)) { const char *a = c + 4; while (*a == ' ') a++;
+                                      g_sync_ms = atoi(a);
+                                      if (g_sync_ms > 500) g_sync_ms = 500; if (g_sync_ms < -500) g_sync_ms = -500;
+                                      snprintf(v, sizeof v, "%d", g_sync_ms); save_setting("sync_ms", v); }
+        else if (!strncmp(c, "footout", 7)) { g_foot_out = out_of(c + 8); save_setting("foot_out", out_name(g_foot_out)); }
+        else if (!strncmp(c, "footvol", 7)) { g_foot_vol = atoi(c + 7); if (g_foot_vol < 0) g_foot_vol = 0; if (g_foot_vol > 100) g_foot_vol = 100;
+                                              snprintf(v, sizeof v, "%d", g_foot_vol); save_setting("foot_volume", v); }
+        else if (!strncmp(c, "padcar", 6)) { const char *a = c + 6; while (*a == ' ') a++;
+                                             g_pad_car = !strncmp(a, "only", 4) || *a == '2' ? 2 : *a ? !strncmp(a, "on", 2) || *a == '1' : !g_pad_car;
+                                             save_setting("pad_car", g_pad_car == 2 ? "2" : g_pad_car ? "1" : "0"); }
+        else { const char *a = c + 4; while (*a == ' ') a++;
+               g_foot = *a ? !strncmp(a, "on", 2) || *a == '1' : !g_foot; save_setting("foot", g_foot ? "1" : "0");
+               g_pocket = g_foot; save_setting("pocket", g_pocket ? "1" : "0"); }   // one switch: pocket radio = playing on foot
+        apply_spk();
+        L("speaker: foot %d (%s), pad_car %d, volume %d, sync %d ms, car lead %d ms (ours %+d)", g_foot, out_name(g_foot_out), g_pad_car, g_foot_vol, g_sync_ms, g_car_lead, g_our_lead);
+        return C_NONE;
+    }
     if (!strncmp(c, "playq ", 6)) {
         int j = atoi(c + 6);
         if (j < 0 || j >= g_nq) return C_NONE;
@@ -268,10 +332,40 @@ static int do_cmd(const char *c) {
         if (i >= 0 && i < g_nt && g_nq < MAXQ) { g_q[g_nq++] = i; notify("Queued: %.80s", g_t[i].label); }
         return C_NONE;
     }
-    if (!strncmp(c, "reload", 6)) { reload_library(); return C_NONE; }
+    if (!strncmp(c, "login", 5)) {
+        if (c[5] != ' ') jf_error("invalid Jellyfin login fields");
+        else if (!reload_library(c + 6)) {
+            g_title[0] = 0;
+            g_outf = g_lastq = 0;
+            write_nowplaying("");
+            update_label();
+            return C_JUMP;
+        }
+        return C_NONE;
+    }
+    if (!strncmp(c, "reload", 6)) {
+        if (!reload_library(NULL) && !g_nt) {
+            g_title[0] = 0;
+            write_nowplaying("");
+            update_label();
+            return C_JUMP;
+        }
+        return C_NONE;
+    }
     if (!strncmp(c, "next", 4)) return C_NEXT;
     if (!strncmp(c, "prev", 4)) return C_PREV;
     if (!strncmp(c, "stop", 4)) return C_STOP;
+    if (!strncmp(c, "streams", 7)) { pt_dump(); return C_NONE; }
+    if (!strncmp(c, "pocket", 6)) { const char *a = c + 6; while (*a == ' ') a++;
+                                     g_pocket = *a ? !strncmp(a, "on", 2) || *a == '1' : !g_pocket; save_setting("pocket", g_pocket ? "1" : "0");
+                                     g_foot = g_pocket; save_setting("foot", g_foot ? "1" : "0"); apply_spk();   // off: music only in the car
+                                     L("pocket radio %s (on foot %s)", g_pocket ? "on" : "off", g_foot ? "plays" : "held"); return C_NONE; }
+    if (!strncmp(c, "peek ", 5)) { unsigned long long a = strtoull(c + 5, NULL, 16); const char *sp = strchr(c + 5, ' ');
+                                   if (g_game_ok) game_peek(a, sp ? atoi(sp + 1) : 4); return C_NONE; }
+    if (!strncmp(c, "pcap", 4)) { pt_pcap(); return C_NONE; }
+    if (!strncmp(c, "capture", 7)) { spk_capture(); return C_NONE; }
+    if (!strncmp(c, "voices", 6)) { pt_watch(atoi(c + 6) > 0 ? atoi(c + 6) : 60); return C_NONE; }
+    if (!strncmp(c, "trackinfo", 9)) { if (g_game_ok) game_track_diag(); return C_NONE; }
     if (!strncmp(c, "pause", 5)) { g_user_pause = 1; apply_pause(); notify("%s paused", APP_NAME); }
     else if (!strncmp(c, "resume", 6)) { g_user_pause = 0; apply_pause(); notify("%s playing", APP_NAME); }
     else if (!strncmp(c, "vol", 3)) { g_volume = atoi(c + 3); L("volume %d (stored; the game's radio volume applies)", g_volume); }
@@ -286,7 +380,7 @@ static int list_reply(const char *c, char *a, size_t an) {
         if (el < 0) el = 0;
         if (tot > 0 && el > tot) el = tot;
         return snprintf(a, an, "%d %d %s %d/%d vol %d sh %d q %d %s", tot > 0 ? el : -1, tot > 0 ? tot : -1,
-                        g_paused ? "paused" : "playing", g_nt ? g_cur + 1 : 0, g_nt, g_volume, g_shuffle, g_nq, g_title);
+                        state_str(), g_nt ? g_cur + 1 : 0, g_nt, g_volume, g_shuffle, g_nq, g_title);
     }
     int up = c[0] == 'u', off = 0, n = 8;
     sscanf(c + (up ? 6 : 3), "%d %d", &off, &n);
@@ -323,25 +417,178 @@ static int diag(char *d, size_t n) {
         g_played, g_errors);
 }
 
+
+// ---- sign-in page: http://127.0.0.1:9114/ (loopback only), opened in the PS5 browser by the phone app: its text
+// fields get the system keyboard. GET: the form and the current state (jf_status). POST /login: url, user, pass
+// (urlencoded) -> the same path as the UDP "login" command, run after the reply is sent.
+#define WEB_PORT 9114
+static int g_web = -1;
+static char g_web_login[JF_LOGIN_MAX + 1];
+static void web_open(void) {
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET; a.sin_port = htons(WEB_PORT); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int one = 1;
+    g_web = socket(AF_INET, SOCK_STREAM, 0);
+    if (g_web < 0) return;
+    setsockopt(g_web, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(g_web, (struct sockaddr *)&a, sizeof a) || listen(g_web, 2)) { L("sign-in page: port %d busy", WEB_PORT); close(g_web); g_web = -1; return; }
+    fcntl(g_web, F_SETFL, fcntl(g_web, F_GETFL) | O_NONBLOCK);   // polled; an accepted socket inherits it (cleared there)
+    L("sign-in page: http://127.0.0.1:%d/", WEB_PORT);
+}
+static int hexv(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+static int form_field(const char *body, const char *key, char *out, size_t cap) {   // urlencoded; 0: found, fits
+    size_t kl = strlen(key);
+    for (const char *p = body; p && *p; p = strchr(p, '&') ? strchr(p, '&') + 1 : NULL) {
+        if (strncmp(p, key, kl) || p[kl] != '=') continue;
+        size_t o = 0;
+        for (const char *q = p + kl + 1; *q && *q != '&'; q++) {
+            int c = (unsigned char)*q;
+            if (c == '+') c = ' ';
+            else if (c == '%' && hexv(q[1]) >= 0 && hexv(q[2]) >= 0) { c = hexv(q[1]) * 16 + hexv(q[2]); q += 2; }
+            if (c == '\t' || c == '\r' || c == '\n' || !c || o + 1 >= cap) return -1;
+            out[o++] = (char)c;
+        }
+        out[o] = 0; return 0;
+    }
+    return -1;
+}
+static void html_esc(char *o, size_t cap, const char *s) {
+    size_t n = 0;
+    for (; *s && n + 7 < cap; s++) {
+        const char *e = *s == '<' ? "&lt;" : *s == '>' ? "&gt;" : *s == '&' ? "&amp;" : *s == '"' ? "&quot;" : NULL;
+        if (e) { size_t l = strlen(e); memcpy(o + n, e, l); n += l; } else o[n++] = *s;
+    }
+    o[n] = 0;
+}
+static char g_web_url[JF_URL_MAX + 1], g_web_user[JF_USER_MAX + 1];   // the last attempt's (prefilled; never the password)
+static int g_web_state;   // 0 nothing sent, 1 signing in, 2 done: g_web_res
+static char g_web_res[300];
+static void web_send(int s, const char *type, const char *b, int n) {
+    char hd[200]; int hl = snprintf(hd, sizeof hd, "HTTP/1.0 200 OK\r\nContent-Type: %s\r\nCache-Control: no-store\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", type, n);
+    send(s, hd, hl, 0); send(s, b, n, 0);
+}
+// One small form. R2 on the PS5 keyboard submits: with a field still empty the page moves to it instead (R2 = Next).
+// After Sign in the page asks /status until the radio answers, shows the result and, signed in, tries to close itself.
+static void web_reply(int s) {
+    char u[JF_URL_MAX * 6 + 1], n[JF_USER_MAX * 6 + 1], h[4600];
+    html_esc(u, sizeof u, g_web_url); html_esc(n, sizeof n, g_web_user);
+    int b = snprintf(h, sizeof h,
+        "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width'><title>" APP_NAME "</title>"
+        "<style>body{background:#101114;color:#eee;font:26px sans-serif;margin:0;display:flex;justify-content:center}"
+        "form{width:min(640px,90vw);margin-top:8vh}h1{color:#e88ab4;font-size:34px;margin:0 0 20px}"
+        "input{display:block;width:100%%;box-sizing:border-box;font:26px sans-serif;padding:14px;margin:0 0 14px;border-radius:10px;"
+        "border:2px solid #333;background:#1c1d22;color:#fff}input:focus{border-color:#e88ab4;outline:0}"
+        "button{width:100%%;font:28px sans-serif;padding:16px;border:0;border-radius:32px;background:#e88ab4;color:#111}"
+        "#m{min-height:34px;margin-top:16px;text-align:center}.ok{color:#8fe3a0}.er{color:#ff8f8f}</style></head><body>"
+        "<form id=f autocomplete=off><h1>Music server sign-in</h1>"
+        "<input name=url placeholder='Server, e.g. 192.168.1.10:8096' value=\"%s\" autocapitalize=off enterkeyhint=next>"
+        "<input name=user placeholder=Username value=\"%s\" autocapitalize=off enterkeyhint=next>"
+        "<input name=pass type=password placeholder=Password enterkeyhint=go>"
+        "<button>Sign in</button><div id=m></div></form>"
+        "<script>var f=document.getElementById('f'),m=document.getElementById('m'),i=f.querySelectorAll('input');"
+        "function say(t,c){m.textContent=t;m.className=c||''}"
+        "f.onsubmit=function(e){e.preventDefault();"
+        "for(var k=0;k<2;k++)if(!i[k].value.trim()){i[k].focus();return}"
+        "if(!i[2].value&&document.activeElement!==i[2]){i[2].focus();return}"
+        "var u=i[0].value.trim();if(!/^https?:\\/\\//i.test(u))u='http://'+u;"
+        "var b='url='+encodeURIComponent(u)+'&user='+encodeURIComponent(i[1].value.trim())+'&pass='+encodeURIComponent(i[2].value);"
+        "say('Signing in\\u2026');var x=new XMLHttpRequest();x.open('POST','/login');x.onload=poll;x.onerror=function(){say('The radio is not answering','er')};x.send(b)};"
+        "function poll(){var x=new XMLHttpRequest();x.open('GET','/status?'+Date.now());x.onload=function(){var t=x.responseText;"
+        "if(t.indexOf('wait')==0)return setTimeout(poll,700);"
+        "if(t.indexOf('ok')==0){say('Signed in \\u2713  Press the PS button to go back to the game.','ok');setTimeout(function(){window.close()},1500)}"
+        "else say('Could not sign in: '+t.replace(/^error /,''),'er')};x.onerror=function(){setTimeout(poll,1000)};x.send()}"
+        "</script></body></html>", u, n);
+    web_send(s, "text/html; charset=utf-8", h, b);
+}
+static int web_poll(void) {   // C_JUMP after a sign-in (the library changed), else C_NONE
+    if (g_web < 0) return C_NONE;
+    int s = accept(g_web, NULL, NULL);
+    if (s < 0) {
+        if (g_web_login[0]) {
+            int r = do_cmd(g_web_login); jf_wipe(g_web_login, sizeof g_web_login);
+            snprintf(g_web_res, sizeof g_web_res, "%s", jf_status()); g_web_state = 2;
+            L("sign-in page: %s", !strncmp(g_web_res, "ok", 2) ? "signed in" : "sign-in failed");
+            return r;
+        }
+        return C_NONE;
+    }
+    fcntl(s, F_SETFL, fcntl(s, F_GETFL) & ~O_NONBLOCK);
+    struct timeval tv = { 2, 0 }; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    static char rq[4096]; size_t n = 0; ssize_t k; char *body = NULL; long cl = 0;
+    while (n + 1 < sizeof rq && (k = recv(s, rq + n, sizeof rq - 1 - n, 0)) > 0) {
+        n += (size_t)k; rq[n] = 0;
+        if (!body && (body = strstr(rq, "\r\n\r\n"))) {
+            body += 4;
+            const char *c = strcasestr(rq, "\r\ncontent-length:"); cl = c ? atol(c + 17) : 0;
+        }
+        if (body && (size_t)(body - rq) + (size_t)cl <= n) break;
+    }
+    if (!strncmp(rq, "POST /login", 11) && body) {
+        char url[JF_URL_MAX + 1], user[JF_USER_MAX + 1], pass[JF_PASS_MAX + 1];
+        if (form_field(body, "url", url, sizeof url) || form_field(body, "user", user, sizeof user) || form_field(body, "pass", pass, sizeof pass) || !url[0] || !user[0]) {
+            snprintf(g_web_res, sizeof g_web_res, "error fill in the server, username and password"); g_web_state = 2;
+        } else {
+            snprintf(g_web_url, sizeof g_web_url, "%s", url); snprintf(g_web_user, sizeof g_web_user, "%s", user);
+            snprintf(g_web_login, sizeof g_web_login, "login %s\t%s\t%s", url, user, pass);
+            g_web_state = 1;
+        }
+        jf_wipe(pass, sizeof pass);
+        web_send(s, "text/plain", "sent", 4);
+    } else if (!strncmp(rq, "GET /status", 11)) {
+        const char *t = g_web_state == 1 ? "wait" : g_web_state == 2 ? g_web_res : jf_status();
+        web_send(s, "text/plain; charset=utf-8", t, (int)strlen(t));
+    } else if (!strncmp(rq, "GET / ", 6) || !strncmp(rq, "GET /?", 6)) web_reply(s);
+    else { const char *nf = "HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; send(s, nf, strlen(nf), 0); }
+    jf_wipe(rq, sizeof rq);
+    close(s);
+    return C_NONE;
+}
 static int poll_cmd(void) {
     int r = C_NONE;
+    if ((r = web_poll()) != C_NONE) return r;
     if (!access(FB_STOP, F_OK)) { unlink(FB_STOP); L("stop: uninstalled from FruitBasket"); return C_STOP; }
-    char c[128];
+    char c[JF_LOGIN_MAX + 4];
     struct sockaddr_in from;
     socklen_t fl = sizeof from;
     ssize_t n;
     while (r == C_NONE && g_ctl >= 0 &&
            (n = recvfrom(g_ctl, c, sizeof c - 1, MSG_DONTWAIT, (struct sockaddr *)&from, &fl)) > 0) {
+        if (n >= 5 && !memcmp(c, "login", 5)) {
+            if (from.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+                if (n > JF_LOGIN_MAX + 2) jf_error("Jellyfin login command too long");
+                else if (memchr(c, 0, (size_t)n)) jf_error("invalid Jellyfin login fields");
+                else {
+                    while (n && (c[n - 1] == '\n' || c[n - 1] == '\r')) n--;
+                    if (n > JF_LOGIN_MAX) jf_error("Jellyfin login command too long");
+                    else { c[n] = 0; r = do_cmd(c); }
+                }
+            }
+            jf_wipe(c, sizeof c);
+            fl = sizeof from;
+            continue;
+        }
+        if (n > 127) n = 127;
         c[n] = 0;
         while (n && (c[n - 1] == '\n' || c[n - 1] == '\r')) c[--n] = 0;
-        if (strncmp(c, "np", 2) && strncmp(c, "status", 6)) L("ctl: %s", c);   // np / status come every second
+        if (strncmp(c, "np", 2) && strncmp(c, "status", 6) && strncmp(c, "spk", 3) && strncmp(c, "gs", 2) && strcmp(c, "jf")) L("ctl: %s", c);
         char a[1400];
         int m = -1;
-        if (!strncmp(c, "status", 6))
-            m = snprintf(a, sizeof a, "%s %d/%d vol %d mode %s %s", g_paused ? "paused" : "playing",
+        if (!strcmp(c, "jf")) m = snprintf(a, sizeof a, "%s", jf_status());
+        else if (!strncmp(c, "status", 6))
+            m = snprintf(a, sizeof a, "%s %d/%d vol %d mode %s %s", state_str(),
                          g_nt ? g_cur + 1 : 0, g_nt, g_volume, g_mode_car ? "car" : "always", g_title);
+        else if (!strncmp(c, "gs", 2)) {   // pocket radio: "<elapsed ms> <length ms> <station>\t<title>\t<artist>", or "-"
+            char sn[64], ti[128], ar[128]; int el, len;
+            if (g_game_ok && !game_station_now(sn, sizeof sn, ti, sizeof ti, ar, sizeof ar, &el, &len))
+                m = snprintf(a, sizeof a, "%d %d %s\t%s\t%s", el, len, sn, ti, ar);
+            else m = snprintf(a, sizeof a, "-");
+        }
         else if (!strncmp(c, "np", 2) || !strncmp(c, "upnext", 6) || !strncmp(c, "lib", 3)) m = list_reply(c, a, sizeof a);
         else if (!strncmp(c, "diag", 4)) m = diag(a, sizeof a);
+        else if (!strncmp(c, "spk", 3))   // the speaker settings (phone app's Settings page)
+            m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d", g_foot,
+                         out_name(g_foot_out), g_pad_car, g_foot_vol, g_sync_ms, spk_connected(), g_car_lead, g_pocket, spk_mode(),
+                         g_game_ok ? pt_radio_on() : -1);
         if (m >= 0) {
             if (m > (int)sizeof a - 1) m = (int)sizeof a - 1;
             sendto(g_ctl, a, (size_t)m, 0, (struct sockaddr *)&from, fl);
@@ -355,10 +602,11 @@ static int poll_cmd(void) {
     g_cmd_t = now_s();
     FILE *f = fopen(CMD_FILE, "r");
     if (!f) return C_NONE;
-    if (!fgets(c, sizeof c, f)) c[0] = 0;
+    if (!fgets(c, 128, f)) c[0] = 0;
     fclose(f);
     unlink(CMD_FILE);
     c[strcspn(c, "\r\n")] = 0;
+    if (!strncmp(c, "login", 5)) { jf_wipe(c, sizeof c); return C_NONE; }
     L("cmd.txt: %s", c);
     return do_cmd(c);
 }
@@ -381,6 +629,22 @@ static int poll_game(void) {
     }
     if (t - g_feed_t >= 0.25) {
         g_feed_t = t;
+        static double rv_t; if (t - rv_t >= 1) { rv_t = t; int o = g_radiovol; read_radiovol(); if (o != g_radiovol) apply_spk(); }
+        static int hook_in, hook_tries; static double hook_t;   // the TV mute hook (controller only in the car): put in when
+        if (g_pad_car == 2 && g_game_ok && g_station && !hook_in && hook_tries < 20 && t - hook_t >= 3) {   // wanted; retried (a
+            hook_t = t; hook_tries++;                                                                       // read can fail at start)
+            if (!game_mute_hook(1)) { pt_mute_list(game_mute_list_addr()); hook_in = 1; }
+            else L("tv mute: no hook yet (try %d of 20), zeroing the rings meanwhile", hook_tries);
+        }
+        if (g_game_ok && g_station) {   // pocket radio: the art shows the game station the car plays
+            uint64_t tn = game_tuned();
+            game_icon_station(pt_radio_on() && tn && tn != g_station ? tn : 0);
+        }
+        static long rd0 = -1; static double moved_t;
+        long rp = pt_read_pos();
+        if (rp != rd0 || pt_buffered() < HIGH / 2) { rd0 = rp; moved_t = t; }   // (a short queue: still filling, not stuck)
+        int h = t - moved_t < 1.0;
+        if (h != g_heard) { g_heard = h; L("%s", h ? "heard again" : "not heard: holding the track (another station, radio off or paused)"); }
         int a = pt_active();
         if (a != g_active) {
             g_active = a;
@@ -405,12 +669,13 @@ static int wait_room(void) {
 }
 
 static int play(int i) {
-    struct track *t = &g_t[i];
+    struct track track = g_t[i];
+    const struct track *t = &track;
     char why[160];
     snprintf(g_title, sizeof g_title, "%s", t->label);
     update_label();
     g_outf = 0; g_lastq = 0;
-    jf_pcm *p = jf_pcm_open(t->id, RATE, why, sizeof why);
+    jf_pcm *p = jf_pcm_open(t->id, RATE, 0, why, sizeof why);
     if (!p) {
         g_errors++;
         L("track %d (%s): cannot open: %s", i, t->id, why);
@@ -425,10 +690,22 @@ static int play(int i) {
     if (g_cover) cover_track(t->id, t->album);
     if (g_track_notify && pt_active()) notify("\xe2\x99\xaa %s", g_title);
     static int16_t buf[PKT * 2];
-    int cmd = C_NONE;
+    int cmd = C_NONE, again = 0;
     for (;;) {
         if ((cmd = wait_room())) break;
         long k = jf_pcm_read(p, buf, PKT);
+        if (k <= 0 && t->secs > 0 && g_outf < (long long)(t->secs - 3) * RATE && again < 3) {
+            // cut short (an error, or the server dropped a stream held while nobody listened): on from there
+            int at = (int)(g_outf / RATE);
+            L("track %d: stream %s at %d of %d s: opening it again from there", i, k < 0 ? "error" : "ended", at, t->secs);
+            jf_pcm_close(p);
+            p = jf_pcm_open(t->id, RATE, at, why, sizeof why);
+            again++;
+            if (p) continue;
+            L("track %d: cannot open again: %s", i, why);
+            g_errors++;
+            return C_NEXT;
+        }
         if (k < 0) { g_errors++; L("track %d: stream error", i); break; }
         if (k == 0) break;
         pt_push(buf, (int)k);
@@ -469,6 +746,7 @@ int main(void) {
     g_logf = fopen(LOG_FILE, "w");
     L("%s %s", APP_NAME, APP_VERSION);
 
+    web_open();
     g_ctl = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in ca;
     memset(&ca, 0, sizeof ca);
@@ -485,10 +763,12 @@ int main(void) {
     srand((unsigned)time(NULL));
     g_t = calloc(MAXT, sizeof *g_t);
     if (!g_t) { L("out of memory"); return 1; }
-    int n = load_library(g_t);
-    if (n > 0) { g_nt = n; g_jf_ok = 1; }   // (the count goes in the radio wheel notification: this runs at the game's launch)
-    else notify("%s: no tracks - set url and api_key in %s", APP_NAME, CFG_JELLYFIN);
+    int n = load_library(g_t, NULL);
+    if (n >= 0) { g_nt = n; g_jf_ok = 1; }   // (the count goes in the radio wheel notification: this runs at the game's launch)
+    else notify("%s: Jellyfin unavailable. Open the phone app for setup.", APP_NAME);
     set_order(g_shuffle, -1);
+
+    if (g_foot || g_pad_car) spk_prepare(L);   // (the only time the speaker service may be loaded: see spk.c)
 
     // the game: wait for it, still taking commands (a "stop" lets a new copy take over)
     L("waiting for the game");
@@ -520,6 +800,8 @@ int main(void) {
     } else { L("output: over whichever station is tuned"); if (g_nt) notify("%s: %d tracks, over the tuned station", APP_NAME, g_nt); }
     if (pt_start(game_pid(), L)) { notify("%s: the radio feed could not start", APP_NAME); return 1; }
     L("output: the game's radio, pid %d", (int)game_pid());
+    apply_spk();
+    if (spk_start(L)) L("speaker: thread could not start");
 
     int c = C_NONE;
     for (;;) {
@@ -529,16 +811,18 @@ int main(void) {
         g_cur = i;
         c = play(i);
         if (c == C_STOP || c == C_GONE) break;
-        if (c == C_NEXT || c == C_PREV || c == C_JUMP) pt_flush();
+        if (c == C_NEXT || c == C_PREV || c == C_JUMP) { pt_flush(); spk_flush(); }
         if (c == C_JUMP) continue;
         if (c == C_PREV) { if (i == g_ord[g_pos]) g_pos = (g_pos + g_nt - 1) % g_nt; }
         else if (g_nq) { g_override = g_q[0]; memmove(g_q, g_q + 1, (size_t)(g_nq - 1) * sizeof g_q[0]); g_nq--; }
         else g_pos = (g_pos + 1) % g_nt;
     }
     pt_flush();
+    spk_stop();
     if (c == C_GONE) { L("game exited: stopping"); return 0; }   // nothing to restore in a dead process
     pt_pause(1);
     if (g_cover) cover_stop();
+    pt_mute_list(0);
     if (g_station) game_station_restore();
     notify("%s stopped", APP_NAME);
     L("stopped");

@@ -4,3 +4,4 @@ release/
 scratch/
 phone/build/
 __pycache__/
+/build/

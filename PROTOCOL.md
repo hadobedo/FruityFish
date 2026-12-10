@@ -7,7 +7,7 @@ compatible with the GTA6-FM-jellyfin radio it replaces.
 
 - **Control:** UDP, bound to `0.0.0.0:9112`. If 9112 is taken, `9122` is used instead (the phone app does not know
   about the fallback). the phone app sends to `127.0.0.1:9112`.
-- One command per datagram, ASCII, no terminator needed (trailing `\r` / `\n` are stripped). Max 127 bytes.
+- One command per datagram, no terminator needed (trailing `\r` / `\n` are stripped). Max 127 bytes, except `login` below.
 - Commands are matched by **prefix** (`next`, `nextxyz` and `next 3` are all `next`).
 - Queries are answered with one datagram to the sender's address and port. Other commands get no reply.
 - **File fallback:** `/data/fruityfish/cmd.txt`, checked every 0.5 s. Its first line is run as one command, then the
@@ -22,6 +22,9 @@ compatible with the GTA6-FM-jellyfin radio it replaces.
 | `status` | `<playing\|paused> <cur>/<n> vol <v> mode <car\|always> <artist - title>` |
 | `upnext <off> <n>` | `<total>` then, per entry, `\n<q\|o><index>\t<artist - title>` |
 | `lib <off> <n>` | `<total>` then, per track, `\no<index>\t<artist - title>` |
+| `jf` | `ok <username>@<server>` or `error <reason>` for the latest Jellyfin load or sign-in attempt |
+| `spk` | `foot <0\|1> out <tv\|pad\|both> padcar <0\|1\|2> vol <0..100> sync <ms> svc <0\|1> carlead <ms> pocket <0\|1> mode <0\|1\|2> radio <-1\|0\|1>`: speaker settings; mode 0 game radio only, 1 on foot, 2 the car's copy to the controller |
+| `gs` | the game station a car plays: `<elapsed ms> <length ms> <station>\t<title>\t<artist>`, or `-` |
 | `diag` | free-form multi-line text for people (not parsed by the phone app) |
 
 - `np`: elapsed and length are `-1` when the length is unknown. `cur` is 1-based (0 with an empty library).
@@ -48,19 +51,34 @@ compatible with the GTA6-FM-jellyfin radio it replaces.
 | `vol<N>` / `vol <N>` | stores N (the phone app sends 0..200 in steps of 10). Reported in `np` / `status`; **no audible effect**: the game's radio volume applies (same as the old radio in radio-output mode) |
 | `mode car\|always` | stored and reported; no effect |
 | `reload` | fetch the library again; the playing track and the queue are kept (matched by item id) |
+| `login <url>\t<username>\t<password>` | sign in, save the token, and replace the library and queue on success |
+| `foot [on\|off]` / `pocket [on\|off]` | play on foot (one setting: `pocket` = `foot`); no argument toggles |
+| `footout tv\|pad\|both` | on foot: the TV, the controller speaker or both |
+| `footvol <0..100>` | on-foot volume |
+| `padcar off\|on\|only` | in a car: the TV, TV + controller, controller only (the TV muted) |
+| `sync <ms>` / `carlead <ms>` / `ourlead <ms>` | controller delay against the TV (-500..500) |
 | `stop` | stop and exit (also accepted while waiting for the game, so a new copy can take over) |
 
+Diagnostics (no reply, results in `radio.log` or files): `voices <s>` every stream player that plays for s seconds;
+`streams` the radio's streams; `trackinfo` the tuned station's tracks; `peek <hex addr> <n>` n qwords of game memory;
+`capture` 20 s of the car copy to `carcopy.wav`; `pcap` 10 s of the controller mix, `pc_master.wav` / `pc_mix.wav`.
+
 Unknown commands are ignored.
+
+Send `login` from `127.0.0.1` with literal tabs between fields. URL, username and password may be up to 255, 127
+and 511 UTF-8 bytes respectively. Use `jf` to check the result after the server and library have responded. The
+command is accepted over UDP only.
 
 ## Files (`/data/fruityfish/`)
 
 | File | |
 |---|---|
-| `jellyfin.txt` | server config: `url=`, `api_key=`, `user=`, `playlist=`, `parent_id=`, `genre=`, `limit=` (template written if missing) |
+| `jellyfin.txt` | `url=`, `username=` and `password=` for initial sign-in. FruityFish saves `token=` and removes `password=` after authentication. API key setup still uses `api_key=` and optional `user=`. Library filters are `playlist=`, `parent_id=`, `genre=` and `limit=`. |
 | `radio.txt` | `shuffle=`, `track_notify=`, `station=vault\|tuned` (template written if missing; old keys tolerated) |
-| `radio.log` | log, truncated at start. Never contains the api key |
+| `radio.log` | log, truncated at start. Jellyfin credentials are omitted |
 | `nowplaying.txt` | the current `artist - title`, cut to 30 bytes |
 | `cmd.txt` | command file fallback (see above) |
+| sign-in page | `http://127.0.0.1:9114/` (loopback only): server, username, password; `GET /status` = `wait` or the `jf` reply. Opened in the PS5 browser by the phone app |
 | `vault_icon.bin` | the game's own wheel icon (64 KB BC7), saved the first time, restored on `stop` |
 
 FruitBasket installs the ELF itself as `/data/fruitbasket/apps/fruityfish_radio/app.elf` (slug `fruityfish_radio`, started once

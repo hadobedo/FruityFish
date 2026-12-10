@@ -52,9 +52,45 @@ static void split(const char *s, char *artist, char *title, size_t n) {   // "Ar
     else { clean(title, s[0] ? s : "Nothing playing", n); artist[0] = 0; }
 }
 
+// the speaker settings (Settings page): the radio's "spk" reply "foot <0|1> out <tv|pad|both> padcar <0|1> vol <n> sync <ms> svc <0|1>"
+static int g_foot = 1, g_padcar, g_sync, g_pocket, g_vol = 60, g_mode, g_radio = -1;
+static char g_delay_tx[32] = " ", g_status[160] = " ", g_station[64];   // texts shown per page (see page_texts)
+static int g_idle;   // the radio holds our track (another station, radio off, the pause menu)
+static int g_page; static char g_out[8] = "tv";
+static void speaker_poll(void) {
+    char r[200], out[8] = "", tx[96]; int foot, padcar, vol, sync, svc = 0, lead = 0, pocket = 0, mode = 0, radio = -1;
+    if (radio_cmd("spk", r, sizeof r) || sscanf(r, "foot %d out %7s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d",
+                                                &foot, out, &padcar, &vol, &sync, &svc, &lead, &pocket, &mode, &radio) < 5) {
+        phone_text(5, "Radio not running"); snprintf(g_delay_tx, sizeof g_delay_tx, " "); snprintf(g_status, sizeof g_status, " "); return;
+    }
+    g_foot = foot; g_padcar = padcar; g_sync = sync; g_pocket = pocket; g_vol = vol; g_mode = mode; g_radio = radio;
+    snprintf(g_out, sizeof g_out, "%s", out);
+    phone_text(5, !foot ? "Off" : !strcmp(out, "both") ? "TV + Controller" : !strcmp(out, "pad") ? "Controller" : "TV");
+    if (sync < 0) snprintf(g_delay_tx, sizeof g_delay_tx, "%d ms", -sync);
+    else if (sync > 0) snprintf(g_delay_tx, sizeof g_delay_tx, "TV %d ms", sync);
+    else snprintf(g_delay_tx, sizeof g_delay_tx, "Off");
+    // the status line (Now Playing): where the radio plays and through what
+    const char *fo = !strcmp(out, "both") ? "TV + Controller" : !strcmp(out, "pad") ? "Controller" : "TV";
+    if (g_station[0]) snprintf(g_status, sizeof g_status, "Game radio \xc2\xb7 %s \xc2\xb7 %s", g_station,
+                               padcar == 2 ? "Controller" : padcar ? "TV + Controller" : "TV");
+    else if (mode == 1) snprintf(g_status, sizeof g_status, "On foot \xc2\xb7 %s", fo);
+    else if (mode == 2 || (radio == 1 && !g_idle)) snprintf(g_status, sizeof g_status, "In a vehicle \xc2\xb7 %s",
+                                                             padcar == 2 ? "Controller" : padcar ? "TV + Controller" : "TV");
+    else if (!foot && radio != 1) snprintf(g_status, sizeof g_status, "On foot: off \xc2\xb7 plays in vehicles");
+    else if (g_idle) snprintf(g_status, sizeof g_status, radio == 1 ? "Held while another station plays" : "Held \xc2\xb7 nothing is listening");
+    else snprintf(g_status, sizeof g_status, "%s", radio < 0 ? "Waiting for the game" : !foot ? "On foot: off \xc2\xb7 plays in vehicles" : "Ready");
+    (void)tx;
+}
+static void page_texts(void) {   // the slots shared between pages: TEXT(2) list / status, TEXT(4) delay / volume
+    char v[16];
+    if (g_page == 0) { phone_text(2, g_status); snprintf(v, sizeof v, "%d%%", g_vol); phone_text(4, v); }
+    else if (g_page == 3) phone_text(4, g_delay_tx);
+}
 static int g_tri = 1;   // Triangle opens us (the switch on page 0)
-static char g_tri_off[160];
 static int g_widget = 1;   // the home screen widget (the card) shown; off while <dir>/widget-off exists
+static int bits(void) {   // INT(2) above bits 0, 1: the switches (layout.py STATE); padcar 2 = the controller alone in the car
+    return g_tri << 2 | g_widget << 3 | g_foot << 4 | (g_padcar > 0) << 5 | g_pocket << 6 | (g_padcar == 2) << 7; }
+static char g_tri_off[160];
 static char g_widget_off[160];
 static void now_playing(double t) {
     char st[600] = {0}, title[160], artist[160], state[16] = {0};
@@ -67,19 +103,35 @@ static void now_playing(double t) {
     } else {
         phone_require(0, 0);   // no radio (for 3 s: the Needs screen)
         phone_text(0, "FruityFish"); phone_text(1, "The radio is not running");
-        phone_int(0, 0); phone_int(1, 0); phone_int(2, g_tri << 2 | g_widget << 3); g_el = g_tot = -1; return;
+        phone_int(0, 0); phone_int(1, 0); phone_int(2, bits()); g_el = g_tot = -1; return;
     }
     phone_require(0, 1);
     split(st + pos, artist, title, sizeof title);
+    char gs[400];   // pocket radio: the car plays a game station: "<elapsed ms> <length ms> <station>\t<title>\t<artist>"
+    if (!radio_cmd("gs", gs, sizeof gs) && gs[0] != '-' && sscanf(gs, "%d %d %n", &el, &tot, &pos) >= 2 && pos) {
+        char *sn = gs + pos, *ti = strchr(sn, '\t'), *ar = ti ? strchr(ti + 1, '\t') : NULL;
+        if (ti) *ti++ = 0;
+        if (ar) *ar++ = 0;
+        clean(title, ti && *ti ? ti : sn, sizeof title);
+        snprintf(g_station, sizeof g_station, "%.60s", sn);
+        if (ar && *ar) { char a2[160]; clean(a2, ar, sizeof a2); snprintf(artist, sizeof artist, "%.100s \xc2\xb7 %.50s", a2, sn); }
+        else clean(artist, ti && *ti ? sn : " ", sizeof artist);
+        track_time(el / 1000, tot > 0 ? tot / 1000 : -1, 1, t);
+        g_playing = 1;
+        phone_text(0, title); phone_text(1, artist);
+        phone_int(2, 1 | sh << 1 | bits());
+        return;
+    }
     if (!nt) { snprintf(title, sizeof title, "See Settings"); snprintf(artist, sizeof artist, "Coming soon: proper Jellyfin login with username and password"); }   // a fresh install / server not reached
-    int playing = strcmp(state, "paused") != 0;
+    int playing = !strcmp(state, "playing");   // "idle": nobody hears it (another station, radio off, the pause menu): held
+    g_station[0] = 0; g_idle = !strcmp(state, "idle");
     track_time(el, tot, playing, t);
     g_playing = playing;
-    phone_text(0, title); phone_text(1, artist); phone_int(2, playing | sh << 1 | g_tri << 2 | g_widget << 3);
+    phone_text(0, title); phone_text(1, artist); phone_int(2, playing | sh << 1 | bits());
 }
 
 // ---- the lists (pages 1 Up Next, 2 Library): ROWS rows of texts 2 + 3, rows map to radio entries ----
-static int g_page, g_off[3], g_total;
+static int g_off[3], g_total;
 static char g_kind[ROWS]; static int g_idx[ROWS];      // row i: 'q' queue entry / 'o' track (index), 0 = empty
 static size_t prefix(const char *s, size_t chars, size_t bytes) {   // bytes of the longest prefix of whole UTF-8
     size_t k = 0, c = 0, best = 0;                                     // characters within both limits
@@ -137,18 +189,20 @@ void app_init(void) {
     g_widget = access(g_widget_off, F_OK) != 0; phone_card_show(g_widget);
 }
 void app_tick(double t) {
-    if (t - g_tnp > 1.0) { g_tnp = t; now_playing(t); }
+    if (t - g_tnp > 1.0) { g_tnp = t; now_playing(t); speaker_poll(); page_texts(); }
     if (t - g_tlist > 3.0) { g_tlist = t; list_refresh(); }   // the queue moves on as tracks end
-    if (g_el >= 0 && g_tot > 0) {      // progress (the meter's Value/Maximum and the m:ss labels bind these)
+    if (g_page == 3) { phone_int(0, g_sync < 0 ? -g_sync : g_sync); phone_int(1, 500); }   // Settings: the delay bar
+    else if (g_el >= 0 && g_tot > 0) {      // progress (the meter's Value/Maximum and the m:ss labels bind these)
         double el = g_playing ? t - g_anchor : g_el; if (el < 0) el = 0; if (el > g_tot) el = g_tot;
         phone_int(0, (int32_t)(el * 1000)); phone_int(1, g_tot * 1000);
     }
 }
 void app_event(int ev) {
     char st[600] = {0}, c[32];
-    if (PHONE_EV_IS_LEFT(ev)) ev &= ~PHONE_EV_LEFT;   // Left on a switch row flips it like Right / Cross
+    int left = PHONE_EV_IS_LEFT(ev);
+    if (left) ev &= ~PHONE_EV_LEFT;   // Left on a switch row flips it like Right / Cross (value rows: the other way)
     if (ev >= PHONE_EV_PAGE(0) && ev < PHONE_EV_PAGE(8)) {          // a page came on screen: its list in text 2
-        g_page = ev - PHONE_EV_PAGE(0); phone_log("page %d", g_page); list_refresh(); return;
+        g_page = ev - PHONE_EV_PAGE(0); phone_log("page %d", g_page); list_refresh(); page_texts(); return;
     }
     switch (ev) {
     case EV_FF_PLAYPAUSE: case PHONE_EV_CARD_PLAYPAUSE: radio_cmd("status", st, sizeof st);
@@ -164,11 +218,31 @@ void app_event(int ev) {
         g_widget = !g_widget; phone_card_show(g_widget); phone_log("home screen widget %s", g_widget ? "shown" : "hidden");
         if (g_widget) unlink(g_widget_off); else { FILE *f = fopen(g_widget_off, "w"); if (f) fclose(f); }
         break;
-    case EV_FF_REFRESH: radio_cmd("reload", NULL, 0); phone_log("refresh: the radio reloads the library"); break;
-    case EV_FF_PGPREV: page_move(-ROWS); return;
-    case EV_FF_PGNEXT: page_move(ROWS); return;
-    case EV_FF_PGBACK: page_move(-100); return;
-    case EV_FF_PGFWD: page_move(100); return;
+    case EV_FF_PADCAR: {            // in the car: TV, TV + Controller, Controller (the TV silent); < > step, Cross = >
+        static const char *const pc[3] = {"padcar off", "padcar on", "padcar only"};
+        g_padcar = (g_padcar + (left ? 2 : 1)) % 3; radio_cmd(pc[g_padcar], NULL, 0); phone_log("%s", pc[g_padcar]); break; }
+    case EV_FF_FOOTOUT: {           // on foot: Off, TV, Controller, TV + Controller
+        static const char *const fo[4] = {"off", "tv", "pad", "both"};
+        int k = !g_foot ? 0 : !strcmp(g_out, "tv") ? 1 : !strcmp(g_out, "pad") ? 2 : 3;
+        k = (k + (left ? 3 : 1)) % 4;
+        if (!k) radio_cmd("foot off", NULL, 0);
+        else { snprintf(c, sizeof c, "footout %s", fo[k]); radio_cmd(c, NULL, 0); if (!g_foot) radio_cmd("foot on", NULL, 0); }
+        phone_log("on foot: %s", fo[k]); break; }
+    case EV_FF_VOL: {               // on-foot volume: a tap 5 %, held 10 %
+        int r = phone_repeat(), step = r < 3 ? 5 : 10;
+        g_vol = left ? (g_vol - 1) / step * step : g_vol / step * step + step;
+        if (g_vol < 0) g_vol = 0; if (g_vol > 100) g_vol = 100;
+        snprintf(c, sizeof c, "footvol %d", g_vol); radio_cmd(c, NULL, 0); page_texts(); return; }
+    case EV_FF_SYNC: {              // the controller waits for the TV: + from Off = 250 ms (Bluetooth headphones); a tap
+        int r = phone_repeat(), step = r < 3 ? 1 : r < 10 ? 10 : 25, mag = g_sync < 0 ? -g_sync : 0;   // = 1 ms, held = 10 then
+        if (!mag) mag = left ? 0 : 250;                                                                 // 25 ms (on round numbers)
+        else if (left) mag = (mag + step - 1) / step * step - step;
+        else mag = mag / step * step + step;
+        g_sync = mag <= 0 ? 0 : mag > 500 ? -500 : -mag; }
+        snprintf(c, sizeof c, "sync %d", g_sync); radio_cmd(c, NULL, 0); phone_log("%s", c); break;
+    case EV_FF_PAGE: { int r = phone_repeat(); page_move((left ? -1 : 1) * (r < 3 ? ROWS : 100)); return; }   // held: 100 at a time
+    case EV_FF_REFRESH:   // Settings' Sign in (32 events at most: it shares Refresh's): the radio's form, loopback only
+        if (g_page == 3) { phone_log("sign-in page: rc %d", phone_open_url("http://127.0.0.1:9114/")); return; } radio_cmd("reload", NULL, 0); phone_log("refresh: the radio reloads the library"); break;
     default: {
         static const int row_ev[ROWS] = {EV_FF_ROW0, EV_FF_ROW1, EV_FF_ROW2, EV_FF_ROW3, EV_FF_ROW4, EV_FF_ROW5, EV_FF_ROW6};
         static const int add_ev[ROWS] = {EV_FF_ADD0, EV_FF_ADD1, EV_FF_ADD2, EV_FF_ADD3, EV_FF_ADD4, EV_FF_ADD5, EV_FF_ADD6};
@@ -180,5 +254,6 @@ void app_event(int ev) {
             if (ev == add_ev[i] && g_kind[i] == 'o') { snprintf(c, sizeof c, "enqueue %d", g_idx[i]); radio_cmd(c, NULL, 0); phone_log("%s", c); break; }
         }
     } }
+    if (ev == EV_FF_PADCAR || ev == EV_FF_FOOTOUT || ev == EV_FF_SYNC) speaker_poll();
     g_tnp = 0; g_tlist = phone_now() - 2.7;   // now playing right away, the list a moment later (the radio switches tracks)
 }

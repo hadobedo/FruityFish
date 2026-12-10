@@ -15,21 +15,21 @@ typedef struct {
     int  secs;            // RunTimeTicks / 10^7, 0 = unknown
 } jf_item;
 
-// Reads the config file (writes a commented template if it is missing).
-// 1: configured, 0: not configured (url or api_key empty), -1: unreadable / bad url.
-int jf_config_load(const char *path, jf_log_fn log);
-// Finds the user (config user=, else the first one). 0 ok, -1 failed.
-int jf_connect(void);
-// Lists the audio items the config selects (playlist= / parent_id= / genre=, limit=), calling cb for each.
+#define JF_URL_MAX 255
+#define JF_USER_MAX 127
+#define JF_PASS_MAX 511
+#define JF_LOGIN_MAX (6 + JF_URL_MAX + 1 + JF_USER_MAX + 1 + JF_PASS_MAX)
+
+// Loads the selected library with the config on disk, or signs in with login="url\tusername\tpassword".
 // cb returns nonzero to stop. Returns the number of items passed to cb, -1 on error.
-int jf_list_audio(int (*cb)(const jf_item *it, void *ud), void *ud, int max);
+int jf_load_library(const char *path, jf_log_fn log, const char *login, int (*cb)(const jf_item *, void *), void *ud, int max);
+const char *jf_status(void);
+int jf_error(const char *reason);
+void jf_wipe(void *buf, size_t n);
 
 const char *jf_base(void);          // "http://host:8096", no trailing slash
-const char *jf_headers(void);       // the Authorization header lines (contain the api key: never log them)
+const char *jf_headers(void);       // credentials for the URL just built on this thread; never log
 // URLs carry no credentials (auth goes in jf_headers), so they are safe to log.
 // PCM: 16-bit little-endian WAV, transcoded by the server to `rate` Hz and 2 channels.
-void jf_audio_wav_url(const char *id, int rate, char *out, size_t n);
+void jf_audio_wav_url(const char *id, int rate, int start_s, char *out, size_t n);   // start_s: from there (s)
 void jf_image_url(const char *id, int size, char *out, size_t n);
-
-// GET base+path into memory (NUL-terminated, caller frees). NULL on failure (logged).
-char *jf_get(const char *path, size_t max, size_t *len);

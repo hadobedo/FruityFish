@@ -385,7 +385,9 @@ void game_station_label(const char *text) {
     label_apply();
 }
 
+int game_mute_hook(int on);
 void game_station_restore(void) {
+    game_mute_hook(0);
     unblank_song_line();
     uint64_t vt = 0, str = 0;
     if (g_txt && !rd(g_txt, &vt, 8) && vt == TEXT_VT && !rd(g_txt + 8, &str, 8) && (str == LBL_A || str == LBL_B)) {
@@ -418,7 +420,10 @@ static uint32_t script_function(uint32_t h) {
 }
 // (game fact: callback entry = {u64 vtable CB_VTABLE, +8 i32 kind, +0xC u32 thread id, +0x10 u32 function handle,
 //  +0x14 u32 id from a global counter}, 0x4CFC3D5..0x4CFC3FB)
-static int radio_wheel_open(void) {
+static volatile int g_wheel_seen;        // radio_wheel_open's last answer (the main thread asks 20x a second)
+static int radio_wheel_open_(void);
+static int radio_wheel_open(void) { return g_wheel_seen = radio_wheel_open_(); }
+static int radio_wheel_open_(void) {
     static uint32_t known_id;                // the wheel callback's id, once resolved (saves the handle walk)
     uint8_t tf[2];
     if (rd(TIME_FLAGS, tf, 2) || !(tf[0] & 0x04) || tf[1]) { known_id = 0; return 0; }
@@ -589,8 +594,7 @@ void game_live_tick(void) {
 // sorted u64 entries whose low 41 bits == key >> 23; object = [[ICON_PAGES + bits 41..48 * 8]] + bits 49..63 * 8;
 // texture = [[ICON_SLOTS] + (u16 [object + 6] << 4)]; texture u16 width / height at +0x38 / +0x3A, u8 format at
 // +0x3F, pixel memory at +0x18.) The UI row's icon key is row +8.
-static uint64_t vault_texture(void) {
-    uint64_t row = vault_row(), key = row ? r64(row + 8) : 0;
+static uint64_t icon_texture(uint64_t key) {   // a 256x256 BC7 icon texture by its key, else 0
     if (!key) return 0;
     uint32_t b = (uint32_t)(key & 0xFFF);
     uint64_t bucket = r64(ICON_BUCKETS + b * 8ull), ent = 0;
@@ -609,9 +613,20 @@ static uint64_t vault_texture(void) {
         wh[0] != 256 || wh[1] != 256 || fmt != TEX_BC7) return 0;
     return tex;
 }
+static uint64_t vault_texture(void) { uint64_t row = vault_row(); return row ? icon_texture(r64(row + 8)) : 0; }
+static uint64_t station_texture(uint64_t st) {     // a station's wheel icon (its UI row by the asset's name hash)
+    uint32_t h = r32(station_asset(st) + AS_HASH);
+    uint64_t rows = g_radio ? r64(g_radio + R_UI_ROWS) : 0;
+    uint16_t c = g_radio ? r16(g_radio + R_UI_COUNT) : 0;
+    for (uint16_t i = 0; h && rows && i < c && i < 256; i++)
+        if (r32(rows + i * 0x18ull) == h) return icon_texture(r64(rows + i * 0x18ull + 8));
+    return 0;
+}
 
-static uint8_t g_orig[ICON_BYTES], g_ours[ICON_BYTES];
+static uint8_t g_orig[ICON_BYTES], g_ours[ICON_BYTES], g_stn[ICON_BYTES];
 static int g_have_orig, g_ours_on;
+static uint64_t g_icon_st, g_stn_of;         // pocket radio: show this station's icon (copied in g_stn) in our texture
+static int g_stn_in;                         // g_stn is in the texture now
 static uint64_t g_pix;                       // the texture's pixel memory as last seen
 
 static void save_original(const uint8_t *cur) {
@@ -634,18 +649,217 @@ void game_icon_tick(void) {
         if (g_ours_on) wr(pix, g_ours, ICON_BYTES);
         return;
     }
+    // pocket radio: the car plays a game station: its icon in our texture (the phone's art), except while the radio
+    // wheel is open (there our slot shows our cover / icon, the game's own slot its icon)
+    int stn = g_icon_st && !g_wheel_seen;
+    if (stn && g_stn_of != g_icon_st) {
+        uint64_t t2 = station_texture(g_icon_st), p2 = t2 ? r64(t2 + 0x18) : 0;
+        if (!p2 || rd(p2, g_stn, ICON_BYTES)) stn = 0; else g_stn_of = g_icon_st;
+    }
+    if (stn) {
+        uint8_t a[16];
+        if (!g_stn_in || (!rd(pix, a, 16) && memcmp(a, g_stn, 16))) { wr(pix, g_stn, ICON_BYTES); g_stn_in = 1; }
+        return;
+    }
+    if (g_stn_in) {                          // back from a station's icon: ours, or the game's own
+        g_stn_in = 0;
+        if (g_ours_on) wr(pix, g_ours, ICON_BYTES); else if (g_have_orig) wr(pix, g_orig, ICON_BYTES);
+        return;
+    }
     if (!g_ours_on) return;
     uint8_t a[16], b[16];                    // two sample blocks still ours? else the game rewrote the pixels
     if (rd(pix, a, 16) || rd(pix + ICON_BYTES / 2 + 512, b, 16)) return;
     if (memcmp(a, g_ours, 16) || memcmp(b, g_ours + ICON_BYTES / 2 + 512, 16)) wr(pix, g_ours, ICON_BYTES);
 }
+void game_icon_station(uint64_t st) { g_icon_st = st; }   // 0: our cover / icon again (game_icon_tick applies it)
 
 void game_icon_set(const uint8_t *bc7) {
     g_ours_on = bc7 != NULL;
     if (bc7) memcpy(g_ours, bc7, ICON_BYTES);
     uint64_t tex = vault_texture(), pix = tex ? r64(tex + 0x18) : 0;
+    if (g_stn_in) return;                    // a station's icon is in: ours goes in when it leaves
     if (pix && pix == g_pix) {
         if (bc7) wr(pix, g_ours, ICON_BYTES);
         else if (g_have_orig) wr(pix, g_orig, ICON_BYTES);
     } else game_icon_tick();
+}
+
+// ---- a station's name and its current song (the phone's "pocket radio") ----
+// Song text as the game's natives build it (0x6ED3E37 / 0x6ED6877): the station's current track object (TRACK_FN's
+// walk: station +0x14 count, +0x18 array, last first; type +0x90 & 0x1F == 1, state +0x54), its text markers
+// {u32 ms, u32 id} (count +0xBC, array +0xC0): the last one at or before the play time; texts "<id>S" (title) and
+// "<id>A" (artist), keyed by the game's lowercase one-at-a-time hash.
+static uint32_t atstr_hash(const char *s) {
+    uint32_t h = 0;
+    for (; *s; s++) { unsigned char c = (unsigned char)*s; if (c >= 'A' && c <= 'Z') c += 32; if (c == '\\') c = '/';
+                      h += c; h += h << 10; h ^= h >> 6; }
+    h += h << 3; h ^= h >> 11; h += h << 15;
+    return h;
+}
+static int text_str(uint32_t key, char *out, size_t n) {
+    out[0] = 0;
+    uint64_t o = key ? text_find(key) : 0, vt = 0, str = 0;
+    if (!o || rd(o, &vt, 8) || vt != TEXT_VT || rd(o + 8, &str, 8) || !str) return -1;
+    if (rd(str, out, n - 1)) { out[0] = 0; return -1; }
+    out[n - 1] = 0;
+    return 0;
+}
+uint64_t game_tuned(void) { return g_radio ? r64(g_radio + R_TUNED) : 0; }
+static uint64_t station_track(uint64_t st) {
+    uint32_t n = r32(st + 0x14);
+    uint64_t arr = r64(st + 0x18);
+    if (!arr || n > 64) return 0;
+    for (uint32_t i = n; i-- > 0; ) {
+        uint64_t t = r64(arr + i * 8ull);
+        if (!t || (r32(t + 0x90) & 0x1F) != 1) continue;
+        uint32_t s = r32(t + 0x54);
+        uint8_t live = 0; rd(t + 0x62, &live, 1);
+        if (s == 5 || (s >= 2 && s <= 4 && live)) return t;
+    }
+    return 0;
+}
+int game_station_name(uint64_t st, char *name, size_t n) {
+    name[0] = 0;
+    uint32_t h = r32(station_asset(st) + AS_HASH);
+    uint64_t rows = g_radio ? r64(g_radio + R_UI_ROWS) : 0;
+    uint16_t c = g_radio ? r16(g_radio + R_UI_COUNT) : 0;
+    for (uint16_t i = 0; h && rows && i < c && i < 256; i++)
+        if (r32(rows + i * 0x18ull) == h) return text_str(r32(rows + i * 0x18ull + 4), name, n);
+    return -1;
+}
+void game_track_diag(void) {
+    uint64_t st = game_tuned();
+    char nm[64];
+    game_station_name(st, nm, sizeof nm);
+    L("trackinfo: tuned %llx \"%s\", %u tracks", (unsigned long long)st, nm, st ? r32(st + 0x14) : 0);
+    uint64_t arr = st ? r64(st + 0x18) : 0;
+    for (uint32_t i = 0; arr && i < r32(st + 0x14) && i < 16; i++) {
+        uint64_t t = r64(arr + i * 8ull);
+        if (!t) continue;
+        double d[4]; rd(t + 0x70, d, sizeof d);
+        uint8_t live = 0; rd(t + 0x62, &live, 1);
+        uint64_t vt = r64(t), as = r64(t + 0x2F8);
+        L("  %u: %llx vt %llx (+0x90 %llx) type %x state %u live %u asset %llx hash %08x  70 %.3f 78 %llx 80 %.3f 88 %.3f markers %u",
+          i, (unsigned long long)t, (unsigned long long)vt, (unsigned long long)r64(vt + 0x90), r32(t + 0x90) & 0x1F, r32(t + 0x54),
+          live, (unsigned long long)as, r32(as + 8), d[0], (unsigned long long)r64(t + 0x78), d[2], d[3], r32(t + 0xBC));
+        uint64_t m = r64(t + 0xC0);
+        for (uint32_t k = 0; m && k < r32(t + 0xBC) && k < 6; k++) {
+            uint32_t e[2]; rd(m + k * 8ull, e, 8);
+            char key[16], ti[96], ar[96];
+            snprintf(key, sizeof key, "%uS", e[1]); text_str(atstr_hash(key), ti, sizeof ti);
+            snprintf(key, sizeof key, "%uA", e[1]); text_str(atstr_hash(key), ar, sizeof ar);
+            L("     marker %u: %u ms id %u \"%s\" / \"%s\"", k, e[0], e[1], ti, ar);
+        }
+    }
+    uint64_t cur = st ? station_track(st) : 0;
+    L("trackinfo: current track %llx", (unsigned long long)cur);
+}
+
+// The tuned game station now (not ours; radio on): its name, song title / artist (cached: a text lookup reads ~60 KB
+// of the game's memory), elapsed and length of the song in ms. 0 ok, -1 none.
+// Play time as the track's vfunc +0x90 (0x135FB60): max(0, clock - start + offset) s, start +0x80 (< 0: not
+// started), offset +0x88, clock = [CLOCKS] + i * 0x468 + 0x45A8 for i = u16 [[track +0x78] +8] (valid while +0x4A08 == 1).
+#define CLOCKS 0xEBBB860ull
+static double track_secs(uint64_t t) {
+    double st = 0, off = 0, clk = 0;
+    rd(t + 0x80, &st, 8); rd(t + 0x88, &off, 8);
+    if (st < 0) return off;
+    uint16_t i = r16(r64(t + 0x78) + 8);
+    uint64_t c = r64(CLOCKS);
+    uint8_t ok = 0;
+    if (!c || i > 0xCC || rd(c + i * 0x468ull + 0x4A08, &ok, 1) || ok != 1 || rd(c + i * 0x468ull + 0x45A8, &clk, 8)) return off;
+    double s = clk - st + off;
+    return s > 0 ? s : 0;
+}
+int game_station_now(char *station, size_t sn, char *title, size_t tn, char *artist, size_t an, int *el_ms, int *len_ms) {
+    static uint64_t c_st; static char c_name[64];
+    static uint32_t c_id; static char c_ti[128], c_ar[128];
+    uint8_t on = 0;
+    uint64_t st = game_tuned();
+    if (!g_radio || rd(g_radio + R_ON, &on, 1) || !on || !st || st == g_station) return -1;
+    uint64_t t = station_track(st);
+    if (!t) return -1;
+    if (st != c_st) { c_st = st; game_station_name(st, c_name, sizeof c_name); c_id = 0; }
+    uint32_t n = r32(t + 0xBC), ms = (uint32_t)(track_secs(t) * 1000.0), id = 1, from = 0, to = 0;
+    uint64_t m = r64(t + 0xC0);
+    if (n > 512) n = 0;
+    for (uint32_t k = 0; m && k < n; k++) {         // the last marker at or before the play time (as 0x6ED3F74)
+        uint32_t e[2];
+        if (rd(m + k * 8ull, e, 8)) break;
+        if (e[0] > ms) { to = e[0]; break; }
+        id = e[1]; from = e[0];
+    }
+    if (id != c_id) {
+        char key[16];
+        c_id = id;
+        snprintf(key, sizeof key, "%uS", id); text_str(atstr_hash(key), c_ti, sizeof c_ti);
+        snprintf(key, sizeof key, "%uA", id); text_str(atstr_hash(key), c_ar, sizeof c_ar);
+    }
+    snprintf(station, sn, "%s", c_name);
+    snprintf(title, tn, "%s", c_ti);
+    snprintf(artist, an, "%s", c_ar);
+    *el_ms = (int)(ms - from);
+    *len_ms = to > from ? (int)(to - from) : -1;
+    return 0;
+}
+
+// ---- TV mute: the stream decoder's Read wrapped ----
+// The mixer takes a stream's audio through the decoder's Read (vtable 0xA7959A0 +0x50 = 0x8790A20: copies samples
+// from the ring at the play position, returns the count; Advance at +0x58 then moves the play position). The vtable
+// slot goes to a cave that calls Read, then zeros what it copied when the decoder is in MUTE_LIST (16 pointers): the
+// TV gets silence, the ring keeps the audio (the controller's copy reads it). One 8-byte write puts it in or out.
+#define DEC_VT_READ  0xA7959F0ull   // (game fact: decoder vtable 0xA7959A0 +0x50, the only reference to Read)
+#define DEC_READ     0x8790A20ull
+#define MUTE_CAVE    0x936B800ull   // page padding after the code segment (BLANK_CAVE's page)
+#define MUTE_LIST    (MUTE_CAVE - 0x80)   // 16 x u64 just before the code, in the same padding (the bss slack is other
+                                         // payloads' room: 0xEBC5500.., 0xEBC7000.. hold their data; someone's code starts at
+                                         // 0x936B880, right after ours); written with code_rw
+static const uint8_t MUTE_CODE[67] = {
+    0x53, 0x41, 0x54, 0x41, 0x55, 0x48, 0x89, 0xFB, 0x49, 0x89, 0xF4,   // push rbx, r12, r13; rbx = this; r12 = out
+    0xE8, 0, 0, 0, 0,                                                   // call Read
+    0x48, 0x8D, 0x0D, 0, 0, 0, 0,                                       // lea rcx, [MUTE_LIST]
+    0x41, 0xB8, 0x10, 0x00, 0x00, 0x00,                                 // mov r8d, 16
+    0x48, 0x39, 0x19, 0x74, 0x0B, 0x48, 0x83, 0xC1, 0x08, 0x41, 0xFF, 0xC8, 0x75, 0xF2, 0xEB, 0x10,   // this in the list?
+    0x41, 0x89, 0xC5, 0x4C, 0x89, 0xE7, 0x8D, 0x0C, 0x00, 0x31, 0xC0, 0xF3, 0xAA, 0x44, 0x89, 0xE8,   // zero 2 x count bytes
+    0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3 };                               // pop r13, r12, rbx; ret
+static int g_mute_on;
+int game_mute_hook(int on) {        // 0 ok (in / out), -1 not done
+    uint64_t cur = 0;
+    if (code_rw(DEC_VT_READ, &cur, 8, 0)) { L("tv mute: vtable unreadable"); return -1; }
+    if (!on) {
+        uint64_t z[16] = {0};
+        if (g_mute_on) code_rw(MUTE_LIST, z, sizeof z, 1);
+        if (cur == MUTE_CAVE) { uint64_t o = DEC_READ; if (code_rw(DEC_VT_READ, &o, 8, 1)) { L("tv mute: restore failed"); return -1; } }
+        if (g_mute_on) L("tv mute: hook out");
+        g_mute_on = 0;
+        return 0;
+    }
+    if (cur != DEC_READ && cur != MUTE_CAVE) { L("tv mute: Read slot holds %llx (someone else's): not hooked", (unsigned long long)cur); return -1; }
+    uint8_t c[sizeof MUTE_CODE], have[sizeof MUTE_CODE];
+    memcpy(c, MUTE_CODE, sizeof c);
+    int32_t r1 = (int32_t)(DEC_READ - (MUTE_CAVE + 16)), r2 = (int32_t)(MUTE_LIST - (MUTE_CAVE + 23));
+    memcpy(c + 12, &r1, 4); memcpy(c + 19, &r2, 4);
+    if (code_rw(MUTE_CAVE, have, sizeof have, 0)) { L("tv mute: cave area unreadable"); return -1; }
+    if (memcmp(have, c, sizeof c)) {                // not this code: free, or ours with another list address (an older build)
+        int ours = !memcmp(have, c, 19) && !memcmp(have + 23, c + 23, sizeof c - 23), zero = 1;
+        for (size_t i = 0; i < sizeof have; i++) if (have[i]) zero = 0;
+        if (!ours && !zero) { L("tv mute: cave area not free"); return -1; }
+        uint64_t lst[16];
+        if (code_rw(MUTE_LIST, lst, sizeof lst, 0)) { L("tv mute: list area unreadable"); return -1; }
+        for (int i = 0; i < 16; i++) if (lst[i]) { L("tv mute: list area not free"); return -1; }
+        if (code_rw(MUTE_CAVE, c, sizeof c, 1) || code_rw(MUTE_CAVE, have, sizeof have, 0) || memcmp(have, c, sizeof c)) { L("tv mute: cave write failed"); return -1; }
+    }
+    if (cur != MUTE_CAVE) { uint64_t n = MUTE_CAVE; if (code_rw(DEC_VT_READ, &n, 8, 1)) { L("tv mute: vtable write failed"); return -1; } }
+    g_mute_on = 1;
+    L("tv mute: hook in (decoder Read -> cave %llx, list %llx)", (unsigned long long)MUTE_CAVE, (unsigned long long)MUTE_LIST);
+    return 0;
+}
+uint64_t game_mute_list_addr(void) { return g_mute_on ? MUTE_LIST : 0; }
+int game_mute_write(const uint64_t *list) { return g_mute_on ? code_rw(MUTE_LIST, (void *)list, 16 * 8, 1) : -1; }
+void game_peek(uint64_t a, int n) {   // diagnostics: n x 32 bytes at a
+    for (int i = 0; i < n; i++) {
+        uint64_t q[4] = {0}; rd(a + i * 32ull, q, sizeof q);
+        L("peek %llx: %016llx %016llx %016llx %016llx", (unsigned long long)(a + i * 32ull), (unsigned long long)q[0],
+          (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3]);
+    }
 }

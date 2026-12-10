@@ -18,7 +18,10 @@ OUT     := $(NAME).elf
 SRCS    := src/main.c \
            src/net/net.c \
            src/jellyfin/jf.c src/jellyfin/json.c src/jellyfin/jf_pcm.c \
-           src/radio/passthru.c src/radio/game.c src/radio/cover.c src/radio/kwrap.c
+           src/radio/passthru.c src/radio/game.c src/radio/cover.c src/radio/kwrap.c \
+           src/spk/spk.c src/spk/inject.c src/spk/blob.S
+# the speaker service: its own payload ELF, run inside SceShellUI (src/spk/service.c), linked in by blob.S
+SPK_ELF := build/spk_service.elf
 HDRS    := $(wildcard src/*.h src/*/*.h)
 # every kernel_* call goes through kwrap.c's mutex (the SDK's kernel r/w primitive is not thread-safe)
 WRAP    := -Wl,--wrap=kernel_copyin,--wrap=kernel_copyout,--wrap=kernel_proc_copyin,--wrap=kernel_proc_copyout,--wrap=kernel_getlong,--wrap=kernel_get_proc,--wrap=kernel_get_vmem_protection,--wrap=kernel_set_vmem_protection
@@ -28,12 +31,16 @@ LIBS    := -lSceNet -lSceSsl -lSceHttp -lkernel_sys -lpthread -lkernel
 
 all: $(OUT)
 
-$(OUT): $(SRCS) $(HDRS) Makefile
-	$(CC) $(CFLAGS) -o $@ $(SRCS) $(WRAP) $(LIBS)
+$(OUT): $(SRCS) $(HDRS) $(SPK_ELF) Makefile
+	$(CC) $(CFLAGS) -DSPK_ELF='"$(SPK_ELF)"' -o $@ $(SRCS) $(WRAP) $(LIBS)
+
+$(SPK_ELF): src/spk/service.c src/spk/proto.h Makefile
+	mkdir -p build
+	$(CC) $(CFLAGS) -o $@ src/spk/service.c -lSceAudioOut -lSceUserService
 
 release: $(OUT)
 	mkdir -p release
 	cp $(OUT) release/$(OUT)
 
 clean:
-	rm -rf $(OUT) release
+	rm -rf $(OUT) release build

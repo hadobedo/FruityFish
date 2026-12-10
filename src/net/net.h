@@ -12,6 +12,7 @@ extern char net_why[96];   // the last failure's library codes (for the log; sha
 // > 0: the HTTP status (not 200). < 0: NET_E*. got: bytes so far, may be NULL. max: the largest body accepted.
 // headers: NULL or "Name: value\r\n" lines.
 int net_get(const char *url, const char *headers, uint8_t **out, size_t *n, size_t max, volatile uint32_t *got);
+int net_post(const char *url, const char *headers, const char *body, uint8_t **out, size_t max);
 
 // Streaming GET. net_open returns 0 and *s, or > 0 (HTTP status) / < 0 (NET_E*).
 typedef struct net_stream net_stream;

@@ -24,7 +24,16 @@ void  game_live_tick(void);
 int   game_wheel_pad(void);
 // The game's own station name and song line again (on stop).
 void  game_station_restore(void);
+uint64_t game_tuned(void);
+int   game_station_name(uint64_t st, char *name, size_t n);
+void  game_track_diag(void);
+void  game_peek(uint64_t a, int n);
+int   game_mute_hook(int on);          // the TV mute hook in (1) / out (0): 0 ok
+uint64_t game_mute_list_addr(void);
+int   game_mute_write(const uint64_t *list);   // the 16 decoders muted (0 ok)   // its list (16 decoder pointers), 0 while out
+int   game_station_now(char *station, size_t sn, char *title, size_t tn, char *artist, size_t an, int *el_ms, int *len_ms);
 // The Vault's wheel icon: a 256x256 BC7 picture (65,536 bytes, in the texture's tiled block order), NULL = the
 // game's own icon again. game_icon_tick (~1 s) keeps ours in place if the game reloads the texture.
 void  game_icon_set(const uint8_t *bc7);
 void  game_icon_tick(void);
+void  game_icon_station(uint64_t st);   // pocket radio: show this station's icon in ours (0: ours again)

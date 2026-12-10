@@ -17,10 +17,13 @@ from author import ABOUT, CREDITS
 ART = 'audio_mix_the_vault'   # The Vault's wheel icon: the radio paints the current track's cover into it
 ACCENT = 'COLOR_THEME_ACCENT_PRIMARY'; CARD = 'COLOR_GRAY_XDARK'; MUTED = 'COLOR_TEXT_LIGHT_EMPHASIS_LOW'
 MED = 'COLOR_TEXT_LIGHT_EMPHASIS_MEDIUM'; WHITE = 'COLOR_PURE_WHITE'
-STATE = INT(2)                # bit 0 playing, bit 1 shuffle, bit 2 Triangle on the home screen opens FruityFish, bit 3 widget shown
-def bit(b, on=True): return [v for v in range(16) if bool(v & b) == on]   # the values where one bit of STATE is (not) set
+STATE = INT(2)                # bit 0 playing, bit 1 shuffle, bit 2 Triangle on the home screen opens FruityFish, bit 3 widget shown,
+                              # bit 5 controller speaker in the car (bit 4: radio on foot, set; no switch shows it),
+                              # bit 6 pocket radio (Now Playing shows the game station the car plays), bit 7 the car: the controller
+                              # alone (the TV silent; bit 5 set too)
+def bit(b, on=True): return [v for v in range(256) if bool(v & b) == on]   # the values where one bit of STATE is (not) set
 PLAYING, PAUSED, SHUF_ON, SHUF_OFF, TRI_ON, TRI_OFF = bit(1), bit(1, False), bit(2), bit(2, False), bit(4), bit(4, False)
-WIDGET_ON = bit(8)
+WIDGET_ON, FOOT_ON, PADCAR_ON, POCKET_ON = bit(8), bit(16), bit(32), bit(64)
 
 TABS = ['Now Playing', 'Up Next', 'Library']
 TAB_H = 120
@@ -80,14 +83,21 @@ def playpause():               # pause bars while playing, play triangle while p
     play = image('IMG_Play', 'audio_play', CENTER(84, 84, m=(10, 0, 0, 0)), color='COLOR_PURE_BLACK',
                  binding=bind_alpha(STATE, {v: 100 for v in PAUSED}, default=0))
     return panel('PAN_PlayPause', [pause, play], CENTER())
+def looks(name, choices, size=32):
+    """Labels over each other, each shown for its STATE values: [(text, color, values)] (a chip's state)."""
+    return panel('PAN_' + name, [label('TXT_%s%d' % (name, i), t, 'WIDGET_SUBHEADER_TEXT', CENTER(), color=c, size=size,
+                                       binding=bind_alpha(STATE, {v: 100 for v in on}, default=0))
+                                 for i, (t, c, on) in enumerate(choices)], CENTER())
 def shuffle_look():            # "Shuffle", in the accent color while on
-    def look(name, color, on): return label(name, 'Shuffle', 'WIDGET_SUBHEADER_TEXT', CENTER(), color=color, size=40,
-                                            binding=bind_alpha(STATE, {v: 100 for v in on}, default=0))
-    return panel('PAN_Shuffle', [look('TXT_ShufOff', WHITE, SHUF_OFF), look('TXT_ShufOn', ACCENT, SHUF_ON)], CENTER())
-
+    return looks('Shuffle', [('Shuffle', WHITE, SHUF_OFF), ('Shuffle', ACCENT, SHUF_ON)])
+CAR_TV = [v for v in range(256) if not v & 32]
+CAR_BOTH = [v for v in range(256) if v & 32 and not v & 128]
+CAR_PAD = [v for v in range(256) if v & 32 and v & 128]
 @app.screen
 def screen():
-    A = 480   # album art size
+    """Art (the album cover; the station's icon with pocket radio on a game station), title, artist, progress, the
+    transport, a status line (TEXT(2) on this page: where it plays and through what), the quick switches, volume."""
+    A = 400   # album art size
     art = panel('PAN_Art', [rect('RECT_ArtBg', color=CARD, radius=24), image('IMG_Art', ART, CENTER(A, A))], LP(A, A, ha='HALIGN_CENTER', m=(0, 16, 0, 0)))
     title = label('TXT_Title', ' ', 'WIDGET_HEADER_TEXT', LP(600, ha='HALIGN_CENTER', m=(0, 20, 0, 0)), color=WHITE,
                   behaviors=[marquee()], halign='CENTER', binding=bind_text(TEXT(0)))
@@ -102,9 +112,15 @@ def screen():
                                           button('FF_PLAYPAUSE', ' ', 200, 200, bg=ACCENT, content=playpause()),
                                           button('FF_NEXT', 'Next', 160, 160, content=skip_glyph(False))],
                       LP(ha='HALIGN_CENTER', m=(0, 8, 0, 0)), horizontal=True, padding=48, behaviors=[row_nav()])
-    extras = stack('STACK_Extras', [button('FF_SHUFFLE', 'Shuffle', 220, 100, content=shuffle_look())],
-                   LP(ha='HALIGN_CENTER'), horizontal=True, padding=24, behaviors=[row_nav()])   # (volume buttons: later)
-    return stack('STACK_Player', [art, title, artist, progress, times, transport, extras], LP(), padding=12)
+    status = label('TXT_Status', ' ', 'WIDGET_SUBHEADER_TEXT', LP(700, ha='HALIGN_CENTER', m=(0, 4, 0, 0)), color=MUTED, size=30,
+                   behaviors=[marquee()], halign='CENTER', binding=bind_text(TEXT(2)))
+    # volume of the radio on foot (TV / controller; in the car the game's radio volume applies): TEXT(4) on this page
+    vol = stepper('Volume', 'FF_VOL', 'Volume', binding=bind_text(TEXT(4)), w=640, h=80, vw=200)
+    shuf = stack('STACK_Shuffle', [button('FF_SHUFFLE', 'Shuffle', 240, 80, content=shuffle_look())], LP(ha='HALIGN_CENTER'),
+                 horizontal=True, behaviors=[row_nav()])
+    # the focusable rows in one navigable column (a bare stepper between row_nav() stacks was skipped by Down)
+    controls = stack('STACK_Controls', [transport, shuf, vol], LP(ha='HALIGN_CENTER'), padding=12, behaviors=[nav(None)])
+    return stack('STACK_Player', [art, title, artist, progress, times, status, controls], LP(), padding=10)
 
 def switch_row(name, text, ev, on):
     """A row with an on/off switch (shown for the STATE values in on). Cross or Left / Right flip it (ev)."""
@@ -113,6 +129,30 @@ def switch_row(name, text, ev, on):
             label('TXT_' + name, text, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT', va='VALIGN_CENTER', m=(24, 0, 0, 0)), color=WHITE, size=34),
             sw]
     return panel('BTN_' + name, look, LP(640, 80, ha='HALIGN_CENTER'), [focusable(), selectable(event(ev)), adjustable(ev)])
+
+def car_row():
+    """In the car: TV, TV + Controller or Controller, a < > stepper like On foot; the value is three labels over each
+    other shown by STATE bits 5 and 7 (no text slot left: texts 4 and 5 are the delay and On foot)."""
+    kids = [stepper('CarOut', 'FF_PADCAR', 'In a vehicle', text=' ', vw=300, minus='\u2039', plus='\u203a')]
+    choices = [('Tv', 'TV', [v for v in range(256) if not v & 32]),
+               ('Both', 'TV + Controller', [v for v in range(256) if v & 32 and not v & 128]),
+               ('Pad', 'Controller', [v for v in range(256) if v & 32 and v & 128])]
+    for name, t, on in choices:   # in the value box of stepper(): vw 300, right margin 20 + 56
+        kids.append(label('TXT_CarOut%s' % name, t, 'WIDGET_SUBHEADER_TEXT', LP(300, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, 76, 0)),
+                          color=WHITE, size=34, halign='CENTER', binding=bind_alpha(STATE, {v: 100 for v in on}, default=0)))
+    return panel('PAN_CarOut', kids, LP(640, 88, ha='HALIGN_CENTER'))
+
+def speaker_settings():
+    """The radio away from the car stereo (the speaker service in the radio payload): on foot through the TV and / or
+    the controller speaker; a copy on the controller in the car; the controller's Bluetooth lag."""
+    rows = [stepper('FootOut', 'FF_FOOTOUT', 'On foot', binding=bind_text(TEXT(5)), vw=300, minus='\u2039', plus='\u203a'),
+            # Off / TV / Controller / TV + Controller (one row: the app has 32 events)
+            car_row(),   # TV / TV + Controller / Controller (the TV silent)
+            # the controller waits 0..500 ms for the TV (a TV on Bluetooth speakers is late): - / + and a bar (INT(0) of
+            # INT(1) while this page is on screen; they are the track time elsewhere); app.c speeds up a held direction
+            slider('Delay', 'FF_SYNC', 'Controller delay', INT(0), INT(1), binding=bind_text(TEXT(4)),
+                   hint='Tap for 1 ms \u00b7 hold to go faster')]   # volume: VI-Patch's Radio Volume row (the radio reads it)
+    return stack('STACK_Speaker', rows, LP(ha='HALIGN_CENTER', m=(0, 8, 0, 0)), padding=8, behaviors=[nav(None)])
 
 def settings():
     """The switches: Triangle on the phone's home screen opens FruityFish (its prompt says so); the home screen widget
@@ -141,8 +181,8 @@ def track_list(library):
     def text(name, color, t): return label(name, ' ', 'WIDGET_SUBHEADER_TEXT', LP(rw - 56, ha='HALIGN_LEFT', va='VALIGN_TOP', m=(28, 0, 0, 0)),
                                            color=color, size=LIST_PT, halign='LEFT', binding=bind_text(TEXT(t)))
     lst = panel('PAN_List', [focus_col, text('TXT_List', WHITE, 2), text('TXT_ListArtists', MUTED, 3)], LP(W, ROW_H * ROWS + 2 * LINE, ha='HALIGN_CENTER'))
-    pg = [button('FF_PGPREV', 'Previous', 220, 88, size=34), button('FF_PGNEXT', 'More', 220, 88, size=34)]
-    if library: pg = [button('FF_PGBACK', '\u2212 100', 150, 88, size=34)] + pg + [button('FF_PGFWD', '+ 100', 150, 88, size=34)]
+    # one row for paging: < Page >, a tap = a page, held = 100 tracks at a time (app.c, phone_repeat)
+    pg = [stepper('Page', 'FF_PAGE', text='Page', w=320, h=88, minus='\u2039', plus='\u203a')]
     paging = stack('STACK_Paging', pg, LP(ha='HALIGN_CENTER'), horizontal=True, padding=16, behaviors=[row_nav()])
     return stack('STACK_ListPage', [lst, paging], LP(), padding=8)
 
@@ -166,9 +206,10 @@ def info(name, lines):
 
 @app.page(SETTINGS)
 def settings_page():
-    return stack('STACK_SettingsPage', [heading('Settings'), settings()]
-                 + info('Setup', ['Edit /data/fruityfish/jellyfin.txt over FTP:', 'url (your server) and api_key', '(Jellyfin: Dashboard > API Keys > +)'])
-                 + info('Coming soon', ['Proper Jellyfin login with', 'username and password']), LP(m=(0, 16, 0, 0)), padding=8)
+    return stack('STACK_SettingsPage', [heading('Where the music plays'), speaker_settings(), heading('App'), settings()]
+                 + [heading('Music server'),
+                    stack('STACK_Login', [button('FF_REFRESH', 'Sign in', 340, 80, size=34)], LP(ha='HALIGN_CENTER'), horizontal=True, behaviors=[row_nav()])]
+                 + info('', ['Opens the PS5 browser: server, username,', 'password. PS button to come back.']), LP(m=(0, 16, 0, 0)), padding=8)
 
 @app.page(1)
 def up_next():

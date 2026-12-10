@@ -75,6 +75,21 @@ static const char *skip(const char *p) {
     return p;
 }
 
+const char *json_field(const char *p, const char *name) {
+    p = ws(p);
+    if (*p++ != '{') return NULL;
+    for (;;) {
+        char key[64];
+        p = json_str(ws(p), key, sizeof key);
+        if (!p || *(p = ws(p)) != ':') return NULL;
+        p = ws(p + 1);
+        if (!strcmp(key, name)) return p;
+        p = skip(p);
+        if (!p || *(p = ws(p)) != ',') return NULL;
+        p++;
+    }
+}
+
 int json_items(const char *json, int bare, int (*cb)(const jf_item *, void *), void *ud) {
     const char *p = ws(json);
     if (!bare) {

@@ -38,3 +38,7 @@ uint64_t __wrap_kernel_getlong(intptr_t a) { LOCK; uint64_t r = __real_kernel_ge
 intptr_t __wrap_kernel_get_proc(pid_t p) { LOCK; intptr_t r = __real_kernel_get_proc(p); UNLOCK; return r; }
 int __wrap_kernel_get_vmem_protection(pid_t p, intptr_t a, size_t n) { LOCK; int r = __real_kernel_get_vmem_protection(p, a, n); UNLOCK; return r; }
 int __wrap_kernel_set_vmem_protection(pid_t p, intptr_t a, size_t n, int prot) { LOCK; int r = __real_kernel_set_vmem_protection(p, a, n, prot); UNLOCK; return r; }
+
+// Held across a sequence of kernel calls that must not interleave with another thread's (spk/inject.c).
+void kwrap_lock(void) { if (g_on) pthread_mutex_lock(&g_km); }
+void kwrap_unlock(void) { if (g_on) pthread_mutex_unlock(&g_km); }
