@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""FruityFish: a Jellyfin client: the radio's remote (a FruitBasket app: FruitBasket/docs/apps.md). Pages: 0 Now Playing, 1 Up Next (the
-queue, then what plays after), 2 Library (every track; Cross plays, + queues), 3 Radio (the game's stations;
-Cross tunes the vehicle), tab bar at the bottom; 4 Settings.
+"""FruityFish: the radio's remote (a FruitBasket app: FruitBasket/docs/apps.md). Pages: 0 Now Playing, 1 Up Next (the
+queue, then what plays after), 2 Library (Songs / Albums / Artists, a < > row: Cross plays or opens, + queues; inside
+an artist or album a Back row first), 3 Radio (the game's stations; Cross tunes the vehicle), tab bar at the bottom;
+4 Settings; 5 Sources (from Settings: Jellyfin, Plex, Local files; Cross turns one on or off).
 Values (set by app.c): INT(0) elapsed ms, INT(1) length ms, INT(2) bit 0 playing, bit 1 shuffle, bit 2 Triangle opens us,
 bit 3 the home screen widget is shown;
 TEXT(0) title, TEXT(1) artist; the list of the page on screen in two labels over each other, "~n~" between lines:
@@ -54,10 +55,11 @@ def tab_bar():
 # The icon: icon.png (our own J on a purple gradient; not Jellyfin's logo - see their branding rules), or FF_ICON
 
 SETTINGS = 4                  # the Settings page (top right; not a tab)
+SOURCES = 5                   # the sources (from Settings)
 def header_items():
     """About at the top left, Settings at the top right; Back on those two pages."""
     p = app.current_page
-    if p in (ui.ABOUT, SETTINGS): return [app.back_button()]
+    if p in (ui.ABOUT, SETTINGS, SOURCES): return [app.back_button()]
     st = panel('BTN_Settings_%d' % p, [rect('RECT_Focus', style='WIDGET_FOCUS_ADORNMENT', radius=24, binding=focus_binding()),
                label('TXT_Settings', 'Settings', 'WIDGET_SUBHEADER_TEXT', CENTER(), color=app.header_text_color, size=40)],
                LP(200, 80, va='VALIGN_CENTER'), page_link(SETTINGS, p))
@@ -67,10 +69,10 @@ def header_items():
 
 ICON = os.environ.get('FF_ICON') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'icon.png')
 app = App(name='FruityFish', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES', icon=ICON, card=True, card_art=ART, card_controls=True,
-          about=ABOUT, header_items=lambda: header_items(), parents={SETTINGS: 0}, credits=CREDITS, version='0.1', changes='First release', footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
+          about=ABOUT, header_items=lambda: header_items(), parents={SETTINGS: 0, SOURCES: SETTINGS}, credits=CREDITS, version='0.1', changes='First release', footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
           requires=[('FruityFish radio', 'github.com/hadobedo/FruityFish')],
           depends=['fruityfish_radio'],   # the radio payload (repo/fruityfish.json: ../FruityFish)
-          description='Your Jellyfin music in the car')
+          description='Your music (Jellyfin, Plex, local files) on the radio')
 
 def skip_glyph(back):          # |< or >| from the game's play triangle and a bar
     tri = image('IMG_Tri', 'audio_play', CENTER(64, 64), color=WHITE, flip=back)
@@ -164,7 +166,7 @@ def settings():
             switch_row('Widget', 'Home screen widget', 'FF_WIDGET', WIDGET_ON)]
     return stack('STACK_Settings', rows, LP(ha='HALIGN_CENTER', m=(0, 8, 0, 0)), padding=8, behaviors=[nav(None)])
 
-def track_list(library):
+def track_list(library, paging=True):
     """ROWS focusable two-line rows over one multi-line label (TEXT(2)). Cross on a row posts FF_ROW<i> (play it); in
     the Library, Right goes to its + (FF_ADD<i>: add it to the queue). Under the list: the range line, then paging."""
     p = app.current_page; rows = []; rw = W - (ROW_H + 16 if library else 0)
@@ -184,6 +186,7 @@ def track_list(library):
                                            color=color, size=LIST_PT, halign='LEFT', binding=bind_text(TEXT(t)))
     lst = panel('PAN_List', [focus_col, text('TXT_List', WHITE, 2), text('TXT_ListArtists', MUTED, 3)], LP(W, ROW_H * ROWS + 2 * LINE, ha='HALIGN_CENTER'))
     # one row for paging: < Page >, a tap = a page, held = 100 tracks at a time (app.c, phone_repeat)
+    if not paging: return lst
     pg = [stepper('Page', 'FF_PAGE', text='Page', w=320, h=88, minus='\u2039', plus='\u203a')]
     paging = stack('STACK_Paging', pg, LP(ha='HALIGN_CENTER'), horizontal=True, padding=16, behaviors=[row_nav()])
     return stack('STACK_ListPage', [lst, paging], LP(), padding=8)
@@ -209,15 +212,27 @@ def info(name, lines):
 @app.page(SETTINGS)
 def settings_page():
     return stack('STACK_SettingsPage', [heading('Where the music plays'), speaker_settings(), heading('App'), settings()]
-                 + [heading('Jellyfin server'),
-                    # the server's address and the signed-in user (TEXT(2) / TEXT(3) on this page; app.c from the radio's "jf")
-                    label('TXT_JfServer', ' ', 'WIDGET_SUBHEADER_TEXT', LP(W - 56, ha='HALIGN_CENTER'), color=WHITE, size=32,
-                          behaviors=[marquee()], halign='CENTER', binding=bind_text(TEXT(2))),
-                    label('TXT_JfUser', ' ', 'WIDGET_SUBHEADER_TEXT', LP(W - 56, ha='HALIGN_CENTER'), color=MED, size=30,
-                          halign='CENTER', binding=bind_text(TEXT(3))),
-                    stack('STACK_Login', [button('FF_REFRESH', 'Sign in / change server', 460, 80, size=34)], LP(ha='HALIGN_CENTER'),
-                          horizontal=True, behaviors=[row_nav()])]
-                 + info('', ['Opens the PS5 browser: server URL, username and', 'password. PS button to come back.']), LP(m=(0, 16, 0, 0)), padding=8)
+                 + [heading('Music'), sources_row()], LP(m=(0, 16, 0, 0)), padding=8)
+
+def sources_row():
+    """Settings' way to the Sources page: a row with what each source has (TEXT(2) on this page: app.c from "src"), >."""
+    look = [rect('RECT_RowHi', color=CARD, radius=16, lp=FILL(), binding=focus_binding()),
+            label('TXT_Sources', 'Music sources', 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT', m=(24, 14, 0, 0)), color=WHITE, size=34),
+            label('TXT_SourcesSub', ' ', 'WIDGET_SUBHEADER_TEXT', LP(560, ha='HALIGN_LEFT', va='VALIGN_BOTTOM', m=(24, 0, 0, 14)), color=MED, size=28,
+                  behaviors=[marquee()], binding=bind_text(TEXT(2))),
+            label('TXT_SourcesGo', '\u203a', 'WIDGET_HEADER_TEXT', LP(ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, 28, 0)), color=MED, size=48)]
+    row = panel('BTN_Sources', look, LP(640, 120, ha='HALIGN_CENTER'), page_link(SOURCES, SETTINGS))
+    return stack('STACK_SourcesRow', [row], LP(ha='HALIGN_CENTER'), padding=0, behaviors=[nav(None)])
+
+@app.page(SOURCES)
+def sources_page():
+    """The sources (the radio's "src"): a row each, its name and in grey On / Off and its status; Cross turns it on or
+    off (the radio loads the library again). Sign in opens the radio's sources page in the PS5 browser (Jellyfin's
+    sign-in, Plex's plex.tv/link code). (New files: the Library's Refresh. 32 events at most: Refresh's event.)"""
+    btns = stack('STACK_SourceBtns', [button('FF_REFRESH', 'Sign in & manage', 420, 80, size=34)],
+                 LP(ha='HALIGN_CENTER'), horizontal=True, padding=24, behaviors=[row_nav()])
+    return stack('STACK_SourcesPage', [heading('Music sources'), track_list(False, paging=False), btns]
+                 + info('', ['Sign in opens the PS5 browser.', 'PS button to come back.']), LP(m=(0, 8, 0, 0)), padding=8)
 
 @app.page(1)
 def up_next():
@@ -225,10 +240,13 @@ def up_next():
 
 @app.page(2)
 def library():
-    # Refresh: the radio loads the Jellyfin library again (new albums without restarting it)
+    """The view (Songs / Albums / Artists: TEXT(4) on this page) on a < > row over the list; inside an artist or an
+    album the list's first row goes back. Refresh: the radio loads its sources again."""
+    view = stack('STACK_View', [stepper('View', 'FF_MODE', 'Show', binding=bind_text(TEXT(4)), w=640, h=80, vw=300, minus='\u2039', plus='\u203a')],
+                 LP(ha='HALIGN_CENTER'), padding=0, behaviors=[nav(None)])
     refresh = stack('STACK_Refresh', [button('FF_REFRESH', 'Refresh library', 340, 80, size=34)], LP(ha='HALIGN_CENTER'),
                     horizontal=True, behaviors=[row_nav()])
-    return stack('STACK_Library', [track_list(True), refresh], LP(m=(0, 16, 0, 0)), padding=8)
+    return stack('STACK_Library', [view, track_list(True), refresh], LP(m=(0, 8, 0, 0)), padding=8)
 
 @app.page(3)
 def radio_page():

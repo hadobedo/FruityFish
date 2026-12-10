@@ -29,7 +29,7 @@
 #include "spk/spk.h"
 
 #define MAXT  4096                  // tracks
-#define MAXQ  64                    // play queue
+#define MAXQ  256                   // play queue (an album fits)
 #define PKT   512                   // frames per push
 #define HIGH  (RATE * 8 / 10)       // keep ~0.8 s queued for the radio
 
@@ -210,6 +210,61 @@ static int load_library(struct track *out, const source *login_src, const char *
     L("library: %d tracks", c.n);
     return c.n;
 }
+// ---- albums and artists (the phone's Library views), built after every load. g_at: the tracks by album (album name,
+// then which album, then disc order); g_alb[a] = its run in g_at. g_ar: the albums by artist; g_art[r] = its run in g_ar.
+struct album { int start, n; };
+struct artist { int start, n, tracks; };
+static int *g_at, *g_ar, g_na, g_nr;
+static struct album *g_alb;
+static struct artist *g_art;
+static const char *t_album(const struct track *t) { return t->album[0] ? t->album : "(no album)"; }
+static const char *t_artist(const struct track *t) { return t->artist[0] ? t->artist : "Unknown artist"; }
+static int same_album(const struct track *a, const struct track *b) {
+    if (a->src != b->src) return 0;
+    if (a->album_key[0] || b->album_key[0]) return !strcmp(a->album_key, b->album_key);
+    return !strcmp(a->album, b->album) && !strcmp(a->artist, b->artist);
+}
+static int at_cmp(const void *x, const void *y) {
+    const struct track *a = &g_t[*(const int *)x], *b = &g_t[*(const int *)y];
+    int c = strcasecmp(t_album(a), t_album(b));
+    if (!c && a->src != b->src) c = a->src < b->src ? -1 : 1;
+    if (!c) c = a->album_key[0] || b->album_key[0] ? strcmp(a->album_key, b->album_key) : strcasecmp(a->artist, b->artist);
+    if (!c) c = (a->no ? a->no : 1 << 30) - (b->no ? b->no : 1 << 30);
+    if (!c) c = strcasecmp(a->title, b->title);
+    return c ? c : *(const int *)x - *(const int *)y;
+}
+static int ar_cmp(const void *x, const void *y) {
+    const struct track *a = &g_t[g_at[g_alb[*(const int *)x].start]], *b = &g_t[g_at[g_alb[*(const int *)y].start]];
+    int c = strcasecmp(t_artist(a), t_artist(b));
+    if (!c) c = strcasecmp(t_album(a), t_album(b));
+    return c ? c : *(const int *)x - *(const int *)y;
+}
+static void build_index(void) {
+    free(g_at); free(g_ar); free(g_alb); free(g_art);
+    g_at = g_ar = NULL; g_alb = NULL; g_art = NULL; g_na = g_nr = 0;
+    if (!g_nt) return;
+    g_at = malloc((size_t)g_nt * sizeof *g_at); g_alb = malloc((size_t)g_nt * sizeof *g_alb);
+    g_ar = malloc((size_t)g_nt * sizeof *g_ar); g_art = malloc((size_t)g_nt * sizeof *g_art);
+    if (!g_at || !g_alb || !g_ar || !g_art) { L("library index: out of memory"); free(g_at); free(g_alb); free(g_ar); free(g_art); g_at = g_ar = NULL; g_alb = NULL; g_art = NULL; return; }
+    for (int i = 0; i < g_nt; i++) g_at[i] = i;
+    qsort(g_at, (size_t)g_nt, sizeof *g_at, at_cmp);
+    for (int i = 0; i < g_nt; i++) {
+        if (!g_na || !same_album(&g_t[g_at[i]], &g_t[g_at[g_alb[g_na - 1].start]])) g_alb[g_na++] = (struct album){ i, 0 };
+        g_alb[g_na - 1].n++;
+    }
+    for (int a = 0; a < g_na; a++) g_ar[a] = a;
+    qsort(g_ar, (size_t)g_na, sizeof *g_ar, ar_cmp);
+    for (int k = 0; k < g_na; k++) {
+        const struct album *al = &g_alb[g_ar[k]];
+        const char *name = t_artist(&g_t[g_at[al->start]]);
+        if (!g_nr || strcasecmp(name, t_artist(&g_t[g_at[g_alb[g_ar[g_art[g_nr - 1].start]].start]])))
+            g_art[g_nr++] = (struct artist){ k, 0, 0 };
+        g_art[g_nr - 1].n++;
+        g_art[g_nr - 1].tracks += al->n;
+    }
+    L("library: %d albums, %d artists", g_na, g_nr);
+}
+
 static const char *src_summary(void) {   // "Jellyfin 2397, Local 120"
     static char b[160]; size_t m = 0; b[0] = 0;
     for (int i = 0; g_sources[i]; i++)
@@ -260,6 +315,7 @@ static int reload_library(const source *login_src, const char *login) {
     struct track *old = g_t;
     int was = g_nt;
     g_t = nt; g_nt = n; g_lib_ok = 1;
+    build_index();
     for (int k = 0; k < was; k++) free(old[k].key);   // (play() keeps its own copies of what it uses)
     free(old);
     if (map_cur >= 0) g_cur = map_cur; else if (g_cur >= g_nt) g_cur = 0;
@@ -380,6 +436,23 @@ static int do_cmd(const char *c) {
         L("play track %d", i);
         return C_JUMP;
     }
+    if (!strncmp(c, "playalbum ", 10) || !strncmp(c, "enqueuealbum ", 13)) {   // "playalbum <a> <k>": its track k now, the rest queued
+        int play = c[0] == 'p', a = -1, k = 0;                                // (in place of the queue); "enqueuealbum <a>": all of it queued
+        sscanf(c + (play ? 10 : 13), "%d %d", &a, &k);
+        if (a < 0 || a >= g_na || k < 0 || k >= g_alb[a].n) return C_NONE;
+        const struct album *al = &g_alb[a];
+        if (play) {
+            g_nq = 0;
+            for (int j = k + 1; j < al->n && g_nq < MAXQ; j++) g_q[g_nq++] = g_at[al->start + j];
+            g_override = g_at[al->start + k];
+            L("play album %d (%s) from track %d, %d queued", a, t_album(&g_t[g_override]), k, g_nq);
+            return C_JUMP;
+        }
+        int was = g_nq;
+        for (int j = 0; j < al->n && g_nq < MAXQ; j++) g_q[g_nq++] = g_at[al->start + j];
+        notify("Queued: %.80s (%d tracks)", t_album(&g_t[g_at[al->start]]), g_nq - was);
+        return C_NONE;
+    }
     if (!strncmp(c, "enqueue ", 8)) {
         int i = atoi(c + 8);
         if (i >= 0 && i < g_nt && g_nq < MAXQ) { g_q[g_nq++] = i; notify("Queued: %.80s", g_t[i].label); }
@@ -441,6 +514,36 @@ static int list_reply(const char *c, char *a, size_t an) {
         if (tot > 0 && el > tot) el = tot;
         return snprintf(a, an, "%d %d %s %d/%d vol %d sh %d q %d %s", tot > 0 ? el : -1, tot > 0 ? tot : -1,
                         state_str(), g_nt ? g_cur + 1 : 0, g_nt, g_volume, g_shuffle, g_nq, g_title);
+    }
+    if (!strncmp(c, "albums", 6) || !strncmp(c, "artists", 7) || !strncmp(c, "album ", 6)) {
+        // "albums <off> <n> [<artist>]": "<total>" then "a<album>\t<name>\t<artist · n tracks>" lines;
+        // "artists <off> <n>": "r<artist>\t<name>\t<n albums · n tracks>"; "album <a> <off> <n>": "t<k> <track>\t<title>\t<no · artist>"
+        int off = 0, n = 8, x = -1, total, m;
+        if (c[5] == 's') sscanf(c + 6, "%d %d %d", &off, &n, &x);
+        else if (c[1] == 'r') sscanf(c + 7, "%d %d", &off, &n);
+        else { sscanf(c + 6, "%d %d %d", &x, &off, &n); if (x < 0 || x >= g_na) return snprintf(a, an, "0"); }
+        if (n > 12) n = 12;
+        int arts = c[1] == 'r', alb = c[5] == ' ', byart = !arts && !alb && x >= 0 && x < g_nr;
+        total = arts ? g_nr : alb ? g_alb[x].n : byart ? g_art[x].n : g_na;
+        m = snprintf(a, an, "%d", total);
+        for (int k = off; k >= 0 && k < off + n && k < total && (size_t)m < an - 1; k++) {
+            char l2[96];
+            if (arts) {
+                const struct artist *r = &g_art[k];
+                snprintf(l2, sizeof l2, "%d album%s \xc2\xb7 %d track%s", r->n, r->n == 1 ? "" : "s", r->tracks, r->tracks == 1 ? "" : "s");
+                m += snprintf(a + m, an - (size_t)m, "\nr%d\t%.60s\t%s", k, t_artist(&g_t[g_at[g_alb[g_ar[r->start]].start]]), l2);
+            } else if (alb) {
+                const struct track *t = &g_t[g_at[g_alb[x].start + k]];
+                if (t->no) snprintf(l2, sizeof l2, "%d \xc2\xb7 %.60s", t->no, t_artist(t)); else snprintf(l2, sizeof l2, "%.60s", t_artist(t));
+                m += snprintf(a + m, an - (size_t)m, "\nt%d %d\t%.60s\t%s", k, g_at[g_alb[x].start + k], t->title, l2);
+            } else {
+                int ai = byart ? g_ar[g_art[x].start + k] : k;
+                const struct track *t = &g_t[g_at[g_alb[ai].start]];
+                snprintf(l2, sizeof l2, "%.50s \xc2\xb7 %d track%s", t_artist(t), g_alb[ai].n, g_alb[ai].n == 1 ? "" : "s");
+                m += snprintf(a + m, an - (size_t)m, "\na%d\t%.60s\t%s", ai, t_album(t), l2);
+            }
+        }
+        return m < (int)an ? m : (int)an - 1;
     }
     int up = c[0] == 'u', off = 0, n = 8;
     sscanf(c + (up ? 6 : 3), "%d %d", &off, &n);
@@ -718,7 +821,8 @@ static int poll_cmd(void) {
         if (n > 127) n = 127;
         c[n] = 0;
         while (n && (c[n - 1] == '\n' || c[n - 1] == '\r')) c[--n] = 0;
-        if (strncmp(c, "np", 2) && strncmp(c, "status", 6) && strncmp(c, "spk", 3) && strncmp(c, "gs", 2) && strcmp(c, "jf") && strcmp(c, "src") && strcmp(c, "stations")) L("ctl: %s", c);
+        if (strncmp(c, "np", 2) && strncmp(c, "status", 6) && strncmp(c, "spk", 3) && strncmp(c, "gs", 2) && strcmp(c, "jf") && strcmp(c, "src") && strcmp(c, "stations") &&
+            strncmp(c, "lib", 3) && strncmp(c, "upnext", 6) && strncmp(c, "album", 5) && strncmp(c, "artists", 7)) L("ctl: %s", c);
         char a[1400];
         int m = -1, then_reload = 0;
         if (!strcmp(c, "jf")) m = snprintf(a, sizeof a, "%s", jf_status());
@@ -743,7 +847,8 @@ static int poll_cmd(void) {
                 m = snprintf(a, sizeof a, "%d %d %s\t%s\t%s", el, len, sn, ti, ar);
             else m = snprintf(a, sizeof a, "-");
         }
-        else if (!strncmp(c, "np", 2) || !strncmp(c, "upnext", 6) || !strncmp(c, "lib", 3)) m = list_reply(c, a, sizeof a);
+        else if (!strncmp(c, "np", 2) || !strncmp(c, "upnext", 6) || !strncmp(c, "lib", 3) || !strncmp(c, "albums", 6) ||
+                 !strncmp(c, "artists", 7) || !strncmp(c, "album ", 6)) m = list_reply(c, a, sizeof a);
         else if (!strcmp(c, "stations")) {   // station picker: "<tuned index> <count>\n<name>\t<name>..." or "-"
             static char nm[1400]; int cur, k = g_game_ok ? game_stations(nm, sizeof nm, &cur) : -1;
             m = k < 0 ? snprintf(a, sizeof a, "-") : snprintf(a, sizeof a, "%d %d\n%s", cur, k, nm);
@@ -957,7 +1062,7 @@ int main(void) {
     g_t = calloc(MAXT, sizeof *g_t);
     if (!g_t) { L("out of memory"); return 1; }
     int n = load_library(g_t, NULL, NULL);
-    if (n >= 0) { g_nt = n; g_lib_ok = 1; }   // (the count goes in the radio wheel notification: this runs at the game's launch)
+    if (n >= 0) { g_nt = n; g_lib_ok = 1; build_index(); }   // (the count goes in the radio wheel notification: this runs at the game's launch)
     else notify("%s: no music found. Open the phone app for setup.", APP_NAME);
     set_order(g_shuffle, -1);
 
