@@ -131,7 +131,7 @@ static void *thread(void *arg) {
         int st = pt_state(), ours = pt_ours(), paused = pt_paused();
         // in the car: the car stereo plays our station (a stereo stream and the radio on). Out of the car the game may keep
         // that stream (a parked car left running) but turns the radio off: that is on foot
-        int in_car = st == 2 && pt_radio_on();
+        int in_car = st == 2 && pt_radio_on() && pt_in_vehicle();   // (headphones: the radio is on on foot)
         // on foot (or the car radio off): ours plays here whatever the car was last tuned to; a car radio on another
         // station plays that one (ours waits). Tuned to ours but its stream not up yet: stay here till it is
         int foot = atomic_load(&g_foot) && !paused && !in_car && !(pt_radio_on() && !ours);

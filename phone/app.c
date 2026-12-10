@@ -84,7 +84,7 @@ static void speaker_poll(void) {
 static void page_texts(void) {   // the slots shared between pages: TEXT(2) list / status, TEXT(4) delay / volume
     char v[16];
     if (g_page == 0) { phone_text(2, g_status); snprintf(v, sizeof v, "%d%%", g_vol); phone_text(4, v); }
-    else if (g_page == 3) {   // Settings: the delay, and the Jellyfin server / user from the radio's "jf"
+    else if (g_page == 4) {   // Settings: the delay, and the Jellyfin server / user from the radio's "jf"
         phone_text(4, g_delay_tx);
         char r[300], sv[300] = " ", us[200] = " ";
         if (radio_cmd("jf", r, sizeof r) || !r[0]) snprintf(sv, sizeof sv, "The radio is not running");
@@ -141,7 +141,7 @@ static void now_playing(double t) {
 }
 
 // ---- the lists (pages 1 Up Next, 2 Library): ROWS rows of texts 2 + 3, rows map to radio entries ----
-static int g_off[3], g_total;
+static int g_off[4], g_total;
 static char g_kind[ROWS]; static int g_idx[ROWS];      // row i: 'q' queue entry / 'o' track (index), 0 = empty
 static size_t prefix(const char *s, size_t chars, size_t bytes) {   // bytes of the longest prefix of whole UTF-8
     size_t k = 0, c = 0, best = 0;                                     // characters within both limits
@@ -162,7 +162,38 @@ static void row_for(char *ta, char *aa, const char *entry, int queued) {   // a 
     snprintf(t, sizeof t, "%s%s", queued ? "\xe2\x99\xaa " : "", title);
     cut(ta, t, TITLE_CHARS, TITLE_BYTES); cut(aa, artist[0] ? artist : " ", ARTIST_CHARS, ARTIST_BYTES);
 }
+static char g_tune_msg[64];   // the Radio page's note on the tuned row (a failed tune) and until when
+static double g_tune_until; static int g_tune_idx = -1;
+static void stations_refresh(void) {   // page 3: the game's stations, ROWS at a time; "Playing" under the tuned one
+    static char r[1500];
+    char ti[512], ar[512]; size_t o = 0, q = 0; int cur = -1, n = 0, pos = 0, i = 0;
+    memset(g_kind, 0, sizeof g_kind);
+    if (radio_cmd("stations", r, sizeof r) || !strcmp(r, "-") || sscanf(r, "%d %d%n", &cur, &n, &pos) < 2) {
+        phone_text(2, !strcmp(r, "-") ? "Waiting for the game's radio" : "The radio is not running"); phone_text(3, " "); g_total = 0; return; }
+    g_total = n;
+    char *p = strchr(r + pos, '\n'), *e = p ? p + 1 : NULL;
+    int bad = g_tune_msg[0] && phone_now() < g_tune_until;
+    for (int k = 0; e && k < g_off[3] + ROWS; k++) {
+        char *tab = strchr(e, '\t'); if (tab) *tab = 0;
+        if (k >= g_off[3]) {
+            char ta[TITLE_BYTES + 4], aa[ARTIST_BYTES + 4], cl[64];
+            clean(cl, e, sizeof cl); cut(ta, cl, TITLE_CHARS, TITLE_BYTES);
+            cut(aa, k == cur ? "Playing" : " ", ARTIST_CHARS, ARTIST_BYTES);
+            if (bad && k == g_tune_idx) cut(aa, g_tune_msg, ARTIST_CHARS, ARTIST_BYTES);
+            g_kind[i] = 's'; g_idx[i] = k;
+            o += (size_t)snprintf(ti + o, sizeof ti - o, "%s%s~n~ ", i ? "~n~" : "", ta);
+            q += (size_t)snprintf(ar + q, sizeof ar - q, "%s ~n~%s", i ? "~n~" : "", aa);
+            i++;
+        }
+        e = tab ? tab + 1 : NULL;
+    }
+    for (; i < ROWS && o < sizeof ti - 8; i++) o += (size_t)snprintf(ti + o, sizeof ti - o, "%s ~n~ ", i ? "~n~" : "");
+    int a = g_off[3] + 1, b = g_off[3] + ROWS; if (b > n) b = n;
+    if (n && o < sizeof ti - 24) snprintf(ti + o, sizeof ti - o, "~n~~n~%d\xe2\x80\x93%d of %d", a, b, n);
+    phone_text(2, ti); phone_text(3, q ? ar : " ");
+}
 static void list_refresh(void) {   // text 2: titles (white), text 3: artists (grey); two labels over each other, a
+    if (g_page == 3) { stations_refresh(); return; }
     if (g_page != 1 && g_page != 2) return;   // blank line in each where the other has text (row i = lines 2i, 2i + 1)
     char cmd[32], r[1500], ti[512], ar[512]; size_t o = 0, q = 0;
     snprintf(cmd, sizeof cmd, "%s %d %d", g_page == 1 ? "upnext" : "lib", g_off[g_page], ROWS);
@@ -185,7 +216,7 @@ static void list_refresh(void) {   // text 2: titles (white), text 3: artists (g
     phone_text(2, ti); phone_text(3, q ? ar : " ");
 }
 static void page_move(int by) {
-    if (g_page != 1 && g_page != 2) return;
+    if (g_page < 1 || g_page > 3) return;
     int off = g_off[g_page] + by;
     if (off > g_total - 1) off = (g_total - 1) / ROWS * ROWS;
     if (off < 0) off = 0;
@@ -201,7 +232,7 @@ void app_init(void) {
 void app_tick(double t) {
     if (t - g_tnp > 1.0) { g_tnp = t; now_playing(t); speaker_poll(); page_texts(); }
     if (t - g_tlist > 3.0) { g_tlist = t; list_refresh(); }   // the queue moves on as tracks end
-    if (g_page == 3) { phone_int(0, g_sync < 0 ? -g_sync : g_sync); phone_int(1, 500); }   // Settings: the delay bar
+    if (g_page == 4) { phone_int(0, g_sync < 0 ? -g_sync : g_sync); phone_int(1, 500); }   // Settings: the delay bar
     else if (g_el >= 0 && g_tot > 0) {      // progress (the meter's Value/Maximum and the m:ss labels bind these)
         double el = g_playing ? t - g_anchor : g_el; if (el < 0) el = 0; if (el > g_tot) el = g_tot;
         phone_int(0, (int32_t)(el * 1000)); phone_int(1, g_tot * 1000);
@@ -243,20 +274,29 @@ void app_event(int ev) {
         g_vol = left ? (g_vol - 1) / step * step : g_vol / step * step + step;
         if (g_vol < 0) g_vol = 0; if (g_vol > 100) g_vol = 100;
         snprintf(c, sizeof c, "footvol %d", g_vol); radio_cmd(c, NULL, 0); page_texts(); return; }
-    case EV_FF_SYNC: {              // the controller waits for the TV: + from Off = 250 ms (Bluetooth headphones); a tap
+    case EV_FF_SYNC: {              // the controller waits for the TV: + from Off = 10 ms (no jump: easy to hit); a tap
         int r = phone_repeat(), step = r < 3 ? 1 : r < 10 ? 10 : 25, mag = g_sync < 0 ? -g_sync : 0;   // = 1 ms, held = 10 then
-        if (!mag) mag = left ? 0 : 250;                                                                 // 25 ms (on round numbers)
+        if (!mag) mag = left ? 0 : 10;                                                                  // 25 ms (on round numbers)
         else if (left) mag = (mag + step - 1) / step * step - step;
         else mag = mag / step * step + step;
         g_sync = mag <= 0 ? 0 : mag > 500 ? -500 : -mag; }
         snprintf(c, sizeof c, "sync %d", g_sync); radio_cmd(c, NULL, 0); phone_log("%s", c); break;
     case EV_FF_PAGE: { int r = phone_repeat(); page_move((left ? -1 : 1) * (r < 3 ? ROWS : 100)); return; }   // held: 100 at a time
     case EV_FF_REFRESH:   // Settings' Sign in (32 events at most: it shares Refresh's): the radio's form, loopback only
-        if (g_page == 3) { phone_log("sign-in page: rc %d", phone_open_url("http://127.0.0.1:9114/")); return; } radio_cmd("reload", NULL, 0); phone_log("refresh: the radio reloads the library"); break;
+        if (g_page == 4) { phone_log("sign-in page: rc %d", phone_open_url("http://127.0.0.1:9114/")); return; } radio_cmd("reload", NULL, 0); phone_log("refresh: the radio reloads the library"); break;
     default: {
         static const int row_ev[ROWS] = {EV_FF_ROW0, EV_FF_ROW1, EV_FF_ROW2, EV_FF_ROW3, EV_FF_ROW4, EV_FF_ROW5, EV_FF_ROW6};
         static const int add_ev[ROWS] = {EV_FF_ADD0, EV_FF_ADD1, EV_FF_ADD2, EV_FF_ADD3, EV_FF_ADD4, EV_FF_ADD5, EV_FF_ADD6};
         for (int i = 0; i < ROWS; i++) {
+            if (ev == row_ev[i] && g_kind[i] == 's') {   // Radio: tune the vehicle's radio to it
+                char r[64] = "";
+                snprintf(c, sizeof c, "tune %d", g_idx[i]); radio_cmd(c, r, sizeof r); phone_log("%s: %s", c, r[0] ? r : "no reply");
+                if (strncmp(r, "ok", 2)) {
+                    snprintf(g_tune_msg, sizeof g_tune_msg, "%s", !strcmp(r, "err vehicle") ? "Get in a vehicle first" : "Could not tune");
+                    g_tune_until = phone_now() + 4; g_tune_idx = g_idx[i];
+                } else g_tune_msg[0] = 0;
+                break;
+            }
             if (ev == row_ev[i] && g_kind[i]) {        // play it (a queue entry: the ones before it go)
                 snprintf(c, sizeof c, g_kind[i] == 'q' ? "playq %d" : "play %d", g_idx[i]); radio_cmd(c, NULL, 0);
                 phone_log("%s", c); if (g_page == 1) g_off[1] = 0; break;

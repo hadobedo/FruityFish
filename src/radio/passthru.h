@@ -19,6 +19,7 @@ void pt_only(uint64_t station);                                // feed only this
 int  pt_state(void);
 int  pt_ours(void);                                            // 1 while our station is the target (not tuned away)
 int  pt_radio_on(void);                                        // the game's radio-active flag (radio +0x1008)
+int  pt_in_vehicle(void);                                      // the player is in a vehicle (radio +0x1007 bit 0); headphones play on foot
 int  pt_paused(void);
 void pt_divert(int on);                                        // on: pt_take() drains the queue, the game gets silence
 long pt_take(int16_t *out, long frames);                       // diverted only; frames taken

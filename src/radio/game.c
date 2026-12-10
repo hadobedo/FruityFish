@@ -87,6 +87,8 @@ static const uint8_t TRACK_PROLOGUE[7] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x56, 0
 #define ICON_BYTES   65536
 
 static game_log_fn L;
+// attach steps to leave out (radio.txt skip=, for finding a crash): b song-line blank, l label, i icon, m TV mute
+char g_skip[8];
 static pid_t g_pid = -1;
 static uint64_t g_radio, g_station;
 
@@ -98,15 +100,43 @@ static uint16_t r16(uint64_t a) { uint16_t v = 0; return rd(a, &v, 2) ? 0 : v; }
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + t.tv_nsec / 1e9; }
 
 // code pages are execute-only: lift to +RW around the access, as the SDK's test_privileges sample does
+// Code and read-only pages: written through the game's page tables (physical memory via the kernel's direct map), never
+// by changing page protection: a protection change is per page, and other payloads' caves run from the same pages
+// (a moment without X there kills the game). Same method as FruitBasket's host (prw).
+static uint64_t g_dmap, g_cr3; static pid_t g_cr3_pid = -1;
+static int cr3_of_game(void) {
+    if (g_cr3_pid == g_pid && g_cr3) return 0;
+    intptr_t proc = kernel_get_proc(g_pid); if (!proc || !KERNEL_OFFSET_VMSPACE_VM_PMAP) return -1;
+    uint64_t vms = (uint64_t)kernel_getlong(proc + KERNEL_OFFSET_PROC_P_VMSPACE), d[2];
+    if (!vms || kernel_copyout((intptr_t)(vms + KERNEL_OFFSET_VMSPACE_VM_PMAP + 32), d, sizeof d)) return -1;
+    g_dmap = d[0] - d[1]; g_cr3 = d[1]; g_cr3_pid = g_pid;
+    return 0;
+}
+static uint64_t v2p(uint64_t va, uint64_t *lim) {
+    uint64_t e = g_cr3 & 0x000ffffffffff000ull;
+    for (int sh = 39; sh >= 12; sh -= 9) {
+        e = (uint64_t)kernel_getlong((intptr_t)(g_dmap + e + ((va >> sh) & 0x1ff) * 8));
+        if (!(e & 1)) return (uint64_t)-1;
+        if ((e & 0x80) || sh == 12) {
+            e &= (1ull << 52) - (1ull << sh); e |= va & ((1ull << sh) - 1);
+            if (lim) *lim = (e | ((1ull << sh) - 1)) + 1;
+            return e;
+        }
+        e &= 0x000ffffffffff000ull;
+    }
+    return (uint64_t)-1;
+}
 static int code_rw(uint64_t a, void *v, size_t n, int write) {
-    if (g_pid <= 0 || !a) return -1;
-    int prot = kernel_get_vmem_protection(g_pid, (intptr_t)a, n);
-    if (prot < 0) return -1;
-    int lift = (prot & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE);
-    if (lift && kernel_set_vmem_protection(g_pid, (intptr_t)a, n, prot | PROT_READ | PROT_WRITE)) return -1;
-    int r = write ? wr(a, v, n) : rd(a, v, n);
-    if (lift) kernel_set_vmem_protection(g_pid, (intptr_t)a, n, prot);
-    return r;
+    if (g_pid <= 0 || !a || cr3_of_game()) return -1;
+    uint8_t *p = v;
+    while (n) {
+        uint64_t lim = 0, pa = v2p(a, &lim);
+        if (pa == (uint64_t)-1 || lim <= pa) return -1;
+        size_t c = (size_t)(lim - pa); if (c > n) c = n;
+        if (write ? kernel_copyin(p, (intptr_t)(g_dmap + pa), c) : kernel_copyout((intptr_t)(g_dmap + pa), p, c)) return -1;
+        a += c; p += c; n -= c;
+    }
+    return 0;
 }
 
 // ---- the process ----
@@ -193,7 +223,7 @@ uint64_t game_station_setup(void) {
     }
     if (st != g_station) L("game: our station = The Vault %llx", (unsigned long long)st);
     g_station = st;
-    blank_song_line(st);
+    if (!strchr(g_skip, 'b')) blank_song_line(st);
     return st;
 }
 
@@ -359,6 +389,7 @@ static int label_target(void) {             // 1 = g_txt is valid
 }
 static void live_request(void);
 static void label_apply(void) {
+    if (strchr(g_skip, 'l')) return;
     if (!g_station || !g_label[0] || !label_target()) return;
     uint64_t str = r64(g_txt + 8);
     if (str == LBL_A || str == LBL_B) {
@@ -386,8 +417,12 @@ void game_station_label(const char *text) {
 }
 
 int game_mute_hook(int on);
+static void foot_unhook(void);
+static void wheel_gate_out(void);
 void game_station_restore(void) {
     game_mute_hook(0);
+    wheel_gate_out();
+    foot_unhook();
     unblank_song_line();
     uint64_t vt = 0, str = 0;
     if (g_txt && !rd(g_txt, &vt, 8) && vt == TEXT_VT && !rd(g_txt + 8, &str, 8) && (str == LBL_A || str == LBL_B)) {
@@ -552,9 +587,11 @@ static void live_fail(const char *why) {
     if (++g_lv.fails >= 2 && !g_lv.off) { g_lv.off = 1; L("live label: off until the game restarts"); }
 }
 
+void game_tune_tick(void);
 void game_live_tick(void) {
     static double label_t;
     if (!g_station || !g_radio) return;
+    game_tune_tick();
     double t = now_s();
     if (t - label_t >= 1.0) { label_t = t; label_apply(); }   // keeps the label if the game reloads its text
     if (g_lv.off) { g_lv.req = 0; return; }
@@ -638,6 +675,7 @@ static void save_original(const uint8_t *cur) {
 }
 
 void game_icon_tick(void) {
+    if (strchr(g_skip, 'i')) return;
     uint64_t tex = vault_texture(), pix = tex ? r64(tex + 0x18) : 0;
     if (!pix) return;
     if (pix != g_pix) {                      // first sight, or the game reloaded the texture
@@ -658,11 +696,15 @@ void game_icon_tick(void) {
     }
     if (stn) {
         uint8_t a[16];
-        if (!g_stn_in || (!rd(pix, a, 16) && memcmp(a, g_stn, 16))) { wr(pix, g_stn, ICON_BYTES); g_stn_in = 1; }
+        if (!g_stn_in || (!rd(pix, a, 16) && memcmp(a, g_stn, 16))) {
+            if (!g_stn_in) L("icon: station %llx's icon in (pixels %llx)", (unsigned long long)g_icon_st, (unsigned long long)pix);
+            wr(pix, g_stn, ICON_BYTES); g_stn_in = 1;
+        }
         return;
     }
     if (g_stn_in) {                          // back from a station's icon: ours, or the game's own
         g_stn_in = 0;
+        L("icon: ours back (pixels %llx)", (unsigned long long)pix);
         if (g_ours_on) wr(pix, g_ours, ICON_BYTES); else if (g_have_orig) wr(pix, g_orig, ICON_BYTES);
         return;
     }
@@ -824,6 +866,7 @@ static const uint8_t MUTE_CODE[67] = {
     0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3 };                               // pop r13, r12, rbx; ret
 static int g_mute_on;
 int game_mute_hook(int on) {        // 0 ok (in / out), -1 not done
+    if (on && strchr(g_skip, 'm')) return -1;
     uint64_t cur = 0;
     if (code_rw(DEC_VT_READ, &cur, 8, 0)) { L("tv mute: vtable unreadable"); return -1; }
     if (!on) {
@@ -862,4 +905,329 @@ void game_peek(uint64_t a, int n) {   // diagnostics: n x 32 bytes at a
         L("peek %llx: %016llx %016llx %016llx %016llx", (unsigned long long)(a + i * 32ull), (unsigned long long)q[0],
           (unsigned long long)q[1], (unsigned long long)q[2], (unsigned long long)q[3]);
     }
+}
+
+// ---- tune: pick the station the player hears (docs: scratch RE, emitter request lists) ----
+// Each radio emitter (one per vehicle radio, one for the player on foot) keeps a request list sorted by priority; the
+// game copies list[0] into +0x1D0 every frame (0x48DF270) and retunes when it differs from +0x1C0 (0x1243BC5). R_TUNED
+// is recomputed from the emitter every frame (0x6C8E12), so writing it is useless.
+#define PLAYER_PED_PTR 0xE0DBCB0ull   // (game fact: [..]+0x20 -> +0x60 = u64 key of the player's ped emitter, 0x6C83F6)
+#define R_PEDMAP_N     0xFA8u         // (game fact: u32 groups (pow2), groups of 0x110 at +0xFB0, 0x6C8417)
+#define R_PEDMAP       0xFB0u
+#define R_VEH          0xF98u         // (game fact: player's vehicle entity, 0x6C8491)
+#define R_IN_VEH       0x1007u        // (game fact: u8 bit 0 = player in R_VEH, 0x6C8CD1)
+#define ENT_IDX_MUL    0xE0DBC74ull   // (game fact: entity id -> info, 0x68BD60)
+#define ENT_IDX_TAB    0xE0DBC80ull
+#define ENT_POOL       0xE0DBC90ull
+#define HOLDER_FN      0x19B1F90ull   // (game fact: vfunc +0x170 fast path = obj+0x1B0, 0x6C80D8)
+#define COMP_POOL      0xB194E20ull   // (game fact: component handle pool, 0x6C85AB)
+#define RADIO_COMP     0x6E24E5B7u
+#define EM_PED_VT      0xA750D40ull   // (game fact: 0x6AA0CFD)
+#define EM_VEH_VT      0xA750FA0ull   // (game fact: 0x4DBB79B, component +0x70)
+#define EM_ON          0x3D7u
+#define EM_PLAYING     0x1C0u
+#define EM_WANTED      0x1D0u
+#define EM_ST_LIST     0x290u         // {u32 cap, u32 count, u64 data}; entries 0x18 {u64 st, u32 t, u32 owner, i32 prio, u8, u8}
+#define EM_ON_LIST     0x2B0u         // entries 0x14 {u32 1 = on / 2 = off, u32 t, u32 owner, i32 prio, u8, u8}
+#define GAME_TIME      0xEB99610ull   // (game fact: u32 stamped into requests, 0x364969B)
+
+static uint64_t ped_emitter(void) {
+    uint64_t p = r64(PLAYER_PED_PTR), q = p ? r64(p + 0x20) : 0, key = q ? r64(q + 0x60) : 0;
+    uint32_t n = r32(g_radio + R_PEDMAP_N); uint64_t grp = r64(g_radio + R_PEDMAP);
+    if (!key || !n || (n & (n - 1)) || n > 64 || !grp) return 0;
+    uint8_t g[0x110];
+    for (uint32_t i = 0, gi = ((uint32_t)key >> 7) & (n - 1); i < n; i++, gi = (gi + 1) & (n - 1)) {
+        if (rd(grp + gi * 0x110ull, g, sizeof g)) return 0;
+        int empty = 0;
+        for (int s = 0; s < 16; s++) {
+            if (g[s] & 0x80) { empty = 1; continue; }
+            uint64_t k, v; memcpy(&k, g + 0x10 + s * 16, 8); memcpy(&v, g + 0x18 + s * 16, 8);
+            if (g[s] == ((uint32_t)key & 0x7F) && k == key) return v && r64(v) == EM_PED_VT ? v : 0;
+        }
+        if (empty) return 0;
+    }
+    return 0;
+}
+static uint64_t veh_emitter(int log) {
+#define VF(...) do { if (log) L("tune: vehicle: " __VA_ARGS__); return 0; } while (0)
+    uint64_t veh = r64(g_radio + R_VEH); if (!veh) VF("none");
+    uint32_t id = r32(veh + 0x9C); if ((id & 0x3E0000) != 0x40000) VF("id %x", id);
+    uint32_t mul = r32(ENT_IDX_MUL), i = (id & 0x1FFFF) * mul + 9;
+    uint64_t tab = r64(ENT_IDX_TAB);
+    uint16_t s = r16(tab + 2ull * i); if (s == 0xFFFF) VF("id %x mul %u tab %llx slot ffff", id, mul, (unsigned long long)tab);
+    uint64_t ep = r64(ENT_POOL), info = s * r64(ep + 0x98) + r64(ep + 0x90);
+    uint64_t obj = r64(info + 0x28), fn = obj ? r64(r64(obj) + 0x170) : 0;
+    if (!obj || fn != HOLDER_FN) VF("id %x slot %u info %llx obj %llx holder vfunc %llx", id, s, (unsigned long long)info, (unsigned long long)obj, (unsigned long long)fn);
+    uint64_t h = obj + 0x1B0; uint8_t f = 0; rd(h + 0x3E, &f, 1); if (!(f & 8)) VF("holder %llx flags %x", (unsigned long long)h, f);
+    uint16_t n = r16(h + 0x18); uint64_t arr = r64(h + 0x10); if (!n || n > 256 || !arr) VF("components %u at %llx", n, (unsigned long long)arr);
+    for (uint16_t k = 0; k < n; k++) {
+        struct { uint32_t type; uint16_t idx, pad; } e;
+        if (rd(arr + 8ull * k, &e, 8) || e.type != RADIO_COMP) continue;
+        uint64_t P = r64(COMP_POOL), base = P ? r64(P) : 0;
+        uint32_t gen = base ? r32(r64(P + 0x20) + 4ull * e.idx) : 0, mask = r32(P + 0x28);
+        if (!base || (~gen & mask)) VF("pool %llx idx %u gen %x mask %x", (unsigned long long)base, e.idx, gen, mask);
+        uint64_t slot = base + (uint64_t)e.idx * r32(P + 8), c = r64(slot);   // pointer or inline: whichever holds the emitter
+        if (r64(slot + 0x70) == EM_VEH_VT) return slot + 0x70;
+        if (c && r64(c + 0x70) == EM_VEH_VT) return c + 0x70;
+        VF("pool %llx idx %u stride %u slot %llx [slot] %llx [slot+70] %llx", (unsigned long long)base, e.idx, r32(P + 8),
+           (unsigned long long)slot, (unsigned long long)c, (unsigned long long)r64(slot + 0x70));
+    }
+    if (log) { L("tune: vehicle: no radio component among %u:", n); for (uint16_t k = 0; k < n && k < 24; k++) { uint32_t e[2]; rd(arr + 8ull * k, e, 8); L("tune:   %08x %x", e[0], e[1]); } }
+    return 0;
+#undef VF
+}
+static uint64_t player_emitter(int foot, int log) {   // foot = 1: the on-foot emitter even while it is off
+    uint64_t E = ped_emitter(); uint8_t on = 0, inv = 0;
+    if (E) rd(E + EM_ON, &on, 1);
+    rd(g_radio + R_IN_VEH, &inv, 1);
+    if (E && (on || (foot && !(inv & 1)))) return E;
+    return (inv & 1) ? veh_emitter(log) : 0;
+}
+// write the top request of list l: 0 ok, 1 appended into spare room, < 0 failed
+static int req_top(uint64_t E, uint32_t l, const void *val, size_t vlen, uint32_t stride, int32_t prio) {
+    struct { uint32_t cap, count; uint64_t data; } h;
+    if (rd(E + l, &h, sizeof h) || !h.data || h.count > 64 || h.cap > 64) return -1;
+    if (h.count) {
+        if (wr(h.data, val, vlen)) return -2;
+        return r64(E + l + 8) == h.data ? 0 : -3;
+    }
+    if (!h.cap) return -4;
+    uint8_t ent[0x18] = {0}; uint32_t t = r32(GAME_TIME), own = 0xFFFFFFFFu;
+    memcpy(ent, val, vlen); memcpy(ent + vlen, &t, 4); memcpy(ent + vlen + 4, &own, 4); memcpy(ent + vlen + 8, &prio, 4);
+    uint32_t one = 1;
+    if (wr(h.data, ent, stride) || wr(E + l + 4, &one, 4)) return -5;
+    return 1;
+}
+static void em_dump(const char *what, uint64_t E, int names) {
+    if (!E) { L("tune: %s emitter none", what); return; }
+    uint8_t on = 0; rd(E + EM_ON, &on, 1);
+    struct { uint32_t cap, count; uint64_t data; } s, o;
+    rd(E + EM_ST_LIST, &s, sizeof s); rd(E + EM_ON_LIST, &o, sizeof o);
+    L("tune: %s E %llx vt %llx on %u playing %llx wanted %llx; station list %u/%u %llx, on list %u/%u %llx", what,
+      (unsigned long long)E, (unsigned long long)r64(E), on, (unsigned long long)r64(E + EM_PLAYING),
+      (unsigned long long)r64(E + EM_WANTED), s.count, s.cap, (unsigned long long)s.data, o.count, o.cap, (unsigned long long)o.data);
+    for (uint32_t i = 0; s.data && i < s.count && i < 8; i++) {
+        struct { uint64_t st; uint32_t t, owner; int32_t prio; uint8_t a, b; uint16_t pad; } e;
+        if (rd(s.data + i * 0x18ull, &e, sizeof e)) break;
+        char nm[64] = ""; if (names) game_station_name(e.st, nm, sizeof nm);
+        L("tune:   st[%u] %llx \"%s\" t %u owner %x prio %d %u %u", i, (unsigned long long)e.st, nm, e.t, e.owner, e.prio, e.a, e.b);
+    }
+    for (uint32_t i = 0; o.data && i < o.count && i < 8; i++) {
+        uint32_t e[5]; if (rd(o.data + i * 0x14ull, e, sizeof e)) break;
+        L("tune:   on[%u] value %u t %u owner %x prio %d", i, e[0], e[1], e[2], (int32_t)e[3]);
+    }
+}
+static uint64_t g_tw_E, g_tw_st; static double g_tw_until, g_tw_last; static uint64_t g_tw_prev[3];
+void game_tune_diag(void) {
+    if (!g_radio) { L("tune: no radio"); return; }
+    uint8_t inv = 0, on = 0; rd(g_radio + R_IN_VEH, &inv, 1); rd(g_radio + R_ON, &on, 1);
+    L("tune: veh %llx/%llx in %x radio on %u tuned %llx", (unsigned long long)r64(g_radio + R_VEH),
+      (unsigned long long)r64(g_radio + 0xFA0), inv, on, (unsigned long long)game_tuned());
+    em_dump("foot", ped_emitter(), 1);
+    em_dump("vehicle", veh_emitter(1), 1);
+}
+// The wheel's stations, in wheel order: n names (tab separated) into out; returns the count, -1 none
+int game_stations(char *out, size_t n, int *cur) {
+    static uint64_t st[64];
+    out[0] = 0; *cur = -1;
+    uint32_t w = g_radio ? r32(g_radio + R_WHEEL) : 0;
+    if (w < 1 || w > 64 || rd(g_radio + R_LIST, st, w * 8ull)) return -1;
+    uint64_t tn = game_tuned(); size_t o = 0;
+    for (uint32_t i = 0; i < w; i++) {
+        static uint64_t c_st[64]; static char c_nm[64][48];   // a name lookup reads ~60 KB of the game: once per station
+        if (c_st[i] != st[i]) {
+            if (st[i] == g_station) snprintf(c_nm[i], sizeof c_nm[i], "The Vault");
+            else if (game_station_name(st[i], c_nm[i], sizeof c_nm[i])) snprintf(c_nm[i], sizeof c_nm[i], "Station %u", i + 1);
+            c_st[i] = st[i];
+        }
+        const char *nm = c_nm[i];
+        if (st[i] == tn) *cur = (int)i;
+        int m = snprintf(out + o, n - o, "%s%s", i ? "\t" : "", nm);
+        if (m < 0 || (size_t)m >= n - o) break;
+        o += m;
+    }
+    return (int)w;
+}
+// Tune the player's radio to wheel station idx (and switch it on). foot = 1: the on-foot radio when out of a vehicle.
+// 0 ok (watched for 3 s in the log), < 0 failed.
+static int foot_request(uint64_t E, uint64_t st, int on);
+static int wheel_gate(int on);
+int game_tune(int idx, int foot) {
+    static uint64_t st[64];
+    uint32_t w = g_radio ? r32(g_radio + R_WHEEL) : 0;
+    if (w < 1 || w > 64 || idx < 0 || (uint32_t)idx >= w || rd(g_radio + R_LIST, st, w * 8ull) || !st[idx]) return -1;
+    uint64_t E = player_emitter(foot, 1);
+    if (!E) { L("tune: no emitter"); game_tune_diag(); return -2; }
+    em_dump("before", E, 0);
+    uint32_t v = 1;
+    if (r64(E) == EM_PED_VT) {               // on foot: through the helper (works before headphones; game-owned lists)
+        int r = foot_request(E, st[idx], 1);
+        if (r == 0) wheel_gate(1);
+        g_tw_E = E; g_tw_st = st[idx]; g_tw_until = now_s() + 3; g_tw_last = 0; memset(g_tw_prev, 0, sizeof g_tw_prev);
+        return r < 0 ? -3 : 0;
+    }
+    int ro = req_top(E, EM_ON_LIST, &v, 4, 0x14, 4), rs = req_top(E, EM_ST_LIST, &st[idx], 8, 0x18, 4);
+    L("tune: %d %llx -> E %llx: on %d station %d", idx, (unsigned long long)st[idx], (unsigned long long)E, ro, rs);
+    g_tw_E = E; g_tw_st = st[idx]; g_tw_until = now_s() + 3; g_tw_last = 0; memset(g_tw_prev, 0, sizeof g_tw_prev);
+    return rs < 0 ? -3 : 0;
+}
+void game_tune_tick(void) {
+    if (!g_tw_E) return;
+    double t = now_s();
+    if (t > g_tw_until) { em_dump("after", g_tw_E, 0); g_tw_E = 0; return; }
+    if (t - g_tw_last < 0.05) return;
+    g_tw_last = t;
+    uint64_t c[3] = { r64(g_tw_E + EM_WANTED), r64(g_tw_E + EM_PLAYING), game_tuned() };
+    if (memcmp(c, g_tw_prev, sizeof c)) {
+        uint8_t on = 0, ron = 0; rd(g_tw_E + EM_ON, &on, 1); rd(g_radio + R_ON, &ron, 1);
+        L("tune: +%.2fs wanted %llx playing %llx tuned %llx (%s) on %u radio %u", 3 - (g_tw_until - t), (unsigned long long)c[0],
+          (unsigned long long)c[1], (unsigned long long)c[2], c[2] == g_tw_st ? "ok" : "not yet", on, ron);
+        memcpy(g_tw_prev, c, sizeof c);
+    }
+}
+// The on-foot radio on (1) / off (2): its on/off request's top entry. 0 ok, < 0 failed (watched like a tune).
+static int foot_request(uint64_t E, uint64_t st, int on);
+static int wheel_gate(int on);
+int game_foot_radio(int on) {
+    uint64_t E = g_radio ? ped_emitter() : 0;
+    if (!E) return -2;
+    em_dump("foot before", E, 0);
+    uint64_t st = r64(E + EM_PLAYING);          // keep its station; none yet: the first on the wheel
+    if (!st) st = r64(E + EM_WANTED);
+    if (!st) { uint64_t w0 = 0; rd(g_radio + R_LIST, &w0, 8); st = w0; }
+    int r = foot_request(E, st, on);
+    if (r == 0) wheel_gate(on);
+    g_tw_E = E; g_tw_st = st; g_tw_until = now_s() + 3; g_tw_last = 0; memset(g_tw_prev, 0, sizeof g_tw_prev);
+    return r < 0 ? -3 : 0;
+}
+
+// ---- the on-foot radio without headphones ----
+// Before the player has used headphones, the on-foot radio's station list has no storage, and only the game can allocate
+// it. A helper in the code segment's page padding takes the on-foot radio's per-update method (vtable 0xA750D40 slot
+// +0x80 = 0x978E40, called from the emitter update at 0x1242382 with rdi = E): it calls the original, then, if our
+// mailbox (bss slack) holds a new request for this E, adds our station request and power request with the game's own
+// inserts (0x3649680 station, 0x3647A00 power: list in rdi, clear in sil, the entry by value at [rsp]; see the native
+// callers at 0x6ED1101 / 0x9793CE), so the game allocates them, on its own thread. Owner FOOT_OWNER replaces our earlier
+// entries; priority 11 beats the game's latched prio-10 off (no headphones item, 0x978F47).
+// Source: scratch/footcave/cave.s (assembled at FOOT_CAVE).
+#define FOOT_SLOT    (EM_PED_VT + 0x80)
+#define FOOT_ORIG    0x978E40ull
+#define FOOT_CAVE    0x936BC00ull      // page padding after the code segment (BLANK_CAVE's page; others use ..0x936B8FF)
+#define FOOT_MB      0xEBC6E80ull      // mailbox, bss slack after BLANK_VAR: {u64 E, u32 seq, u32 ack, station entry 0x18, power entry 0x14}
+#define FOOT_OWNER   0x46460001u
+#define FOOT_PRIO    11
+static const uint8_t FOOT_CODE[] = { 0x53, 0x48, 0x89, 0xFB, 0xE8, 0x37, 0xD2, 0x60, 0xF7, 0x8B, 0x05, 0x79, 0xB2, 0x85, 0x05, 0x3B, 0x05, 0x77, 0xB2, 0x85, 0x05, 0x74, 0x7D, 0x48, 0x3B, 0x1D, 0x62, 0xB2, 0x85, 0x05, 0x75, 0x74, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x05, 0x65, 0xB2, 0x85, 0x05, 0x48, 0x89, 0x04, 0x24, 0x48, 0x8B, 0x05, 0x62, 0xB2, 0x85, 0x05, 0x48, 0x89, 0x44, 0x24, 0x08, 0x48, 0x8B, 0x05, 0x5E, 0xB2, 0x85, 0x05, 0x48, 0x89, 0x44, 0x24, 0x10, 0x48, 0x8D, 0xBB, 0x90, 0x02, 0x00, 0x00, 0x31, 0xF6, 0xE8, 0x2B, 0xDA, 0x2D, 0xFA, 0x48, 0x8B, 0x05, 0x4C, 0xB2, 0x85, 0x05, 0x48, 0x89, 0x04, 0x24, 0x48, 0x8B, 0x05, 0x49, 0xB2, 0x85, 0x05, 0x48, 0x89, 0x44, 0x24, 0x08, 0x8B, 0x05, 0x46, 0xB2, 0x85, 0x05, 0x89, 0x44, 0x24, 0x10, 0x48, 0x8D, 0xBB, 0xB0, 0x02, 0x00, 0x00, 0x31, 0xF6, 0xE8, 0x7C, 0xBD, 0x2D, 0xFA, 0x48, 0x83, 0xC4, 0x20, 0x8B, 0x05, 0xFA, 0xB1, 0x85, 0x05, 0x89, 0x05, 0xF8, 0xB1, 0x85, 0x05, 0x5B, 0xC3 };
+static int g_foot_in;
+static uint32_t g_foot_seq;
+static int foot_hook(void) {             // 0 in
+    if (g_foot_in) return 0;
+    uint64_t cur = 0;
+    if (code_rw(FOOT_SLOT, &cur, 8, 0)) { L("foot radio: vtable unreadable"); return -1; }
+    if (cur != FOOT_ORIG && cur != FOOT_CAVE) { L("foot radio: slot holds %llx (not the game's): not hooked", (unsigned long long)cur); return -1; }
+    uint8_t have[sizeof FOOT_CODE];
+    if (code_rw(FOOT_CAVE, have, sizeof have, 0)) { L("foot radio: cave area unreadable"); return -1; }
+    if (memcmp(have, FOOT_CODE, sizeof have)) {
+        for (size_t i = 0; i < sizeof have; i++) if (have[i]) { L("foot radio: cave area not free"); return -1; }
+        uint8_t mb[0x40];
+        if (rd(FOOT_MB, mb, sizeof mb)) { L("foot radio: mailbox unreadable"); return -1; }
+        for (size_t i = 0; i < sizeof mb; i++) if (mb[i]) { L("foot radio: mailbox area not free"); return -1; }
+        if (code_rw(FOOT_CAVE, (void *)FOOT_CODE, sizeof FOOT_CODE, 1) || code_rw(FOOT_CAVE, have, sizeof have, 0) || memcmp(have, FOOT_CODE, sizeof have)) {
+            L("foot radio: cave write failed"); return -1; }
+    } else {
+        uint32_t sa[2]; if (!rd(FOOT_MB + 8, sa, 8)) g_foot_seq = sa[0] > sa[1] ? sa[0] : sa[1];   // an earlier run's
+    }
+    if (cur != FOOT_CAVE) { uint64_t n = FOOT_CAVE; if (code_rw(FOOT_SLOT, &n, 8, 1)) { L("foot radio: vtable write failed"); return -1; } }
+    g_foot_in = 1;
+    L("foot radio: helper in (slot %llx -> %llx, mailbox %llx)", (unsigned long long)FOOT_SLOT, (unsigned long long)FOOT_CAVE, (unsigned long long)FOOT_MB);
+    return 0;
+}
+static void foot_unhook(void) {
+    uint64_t cur = 0;
+    if (!g_foot_in || code_rw(FOOT_SLOT, &cur, 8, 0)) return;
+    if (cur == FOOT_CAVE) { uint64_t o = FOOT_ORIG; code_rw(FOOT_SLOT, &o, 8, 1); }
+    g_foot_in = 0;
+    L("foot radio: helper out");
+}
+// Our request (on = 1 / off = 2 with station st) for the on-foot radio E, applied by the helper on the game's next update.
+static int foot_request(uint64_t E, uint64_t st, int on) {
+    if (foot_hook()) return -1;
+    struct { uint64_t st; uint32_t t, owner; int32_t prio; uint8_t a, b; uint16_t pad; } se = { st, 0xFFFFFFFFu, FOOT_OWNER, FOOT_PRIO, 0, 0, 0 };
+    struct { uint32_t v, t, owner; int32_t prio; uint8_t a, b; uint16_t pad; } pe = { on ? 1u : 2u, 0xFFFFFFFFu, FOOT_OWNER, FOOT_PRIO, 0, 0, 0 };
+    uint32_t seq = ++g_foot_seq;
+    if (wr(FOOT_MB, &E, 8) || wr(FOOT_MB + 0x10, &se, 0x18) || wr(FOOT_MB + 0x28, &pe, 0x14) || wr(FOOT_MB + 8, &seq, 4)) return -2;
+    for (int i = 0; i < 40; i++) {           // acknowledged within a few frames
+        struct timespec ts = { 0, 5000000 }; nanosleep(&ts, NULL);
+        if (r32(FOOT_MB + 0xC) == seq) { L("foot radio: request %u (%s, station %llx) applied", seq, on ? "on" : "off", (unsigned long long)st); return 0; }
+    }
+    L("foot radio: request %u not picked up in 200 ms (the on-foot radio is not updating?)", seq);
+    return -3;
+}
+
+// ---- the on-foot station wheel without headphones ----
+// The engine's action builder 0x637E6D0 adds the on-foot radio actions (0x585C293B wheel: hold d-pad left
+// INPUT_PLAYER_MENU; 0x07C46049 on/off; 0xE6C15332 next station) only when the local ped's component 7 holds
+// HeadphoneType = standard (0x6381060 / 0x638109D). The 36-byte guard after the component lookup is replaced in place
+// with the same checks plus our flag: flag set -> straight to the three adds (0x63810A7); flag 0 -> the original
+// exits and the native lookup with the same rax/edx. Notes: scratch/wheel-gate-re.md.
+#define WG_SITE      0x6380FFEull
+#define WG_FLAG      (FOOT_MB + 0x3C)  // u8, first byte after the mailbox's power entry
+static const uint8_t WG_ORIG[36] = {
+    0x48, 0x85, 0xC0, 0x0F, 0x84, 0xEC, 0x00, 0x00, 0x00,            // test rax, rax; je 0x63810F3
+    0x83, 0xB8, 0x54, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xDF, 0x00, 0x00, 0x00,   // cmp [rax+0x154], 0; je
+    0x8B, 0x90, 0xD0, 0x02, 0x00, 0x00, 0x85, 0xD2, 0x0F, 0x84, 0xD1, 0x00, 0x00, 0x00 };  // edx = [rax+0x2D0]; je
+static const uint8_t WG_NEW[36] = {
+    0x80, 0x3D, 0xB7, 0x5E, 0x84, 0x08, 0x00,                        // cmp byte [WG_FLAG], 0
+    0x0F, 0x85, 0x9C, 0x00, 0x00, 0x00,                              // jne 0x63810A7 (the three adds)
+    0x31, 0xD2, 0x48, 0x85, 0xC0, 0x74, 0x78,                        // xor edx, edx; test rax, rax; je 0x638108A
+    0x39, 0x90, 0x54, 0x01, 0x00, 0x00, 0x74, 0x70,                  // cmp [rax+0x154], edx; je 0x638108A
+    0x0B, 0x90, 0xD0, 0x02, 0x00, 0x00, 0x74, 0x68 };                // or edx, [rax+0x2D0]; je 0x638108A
+static int g_wg_in;
+static int wheel_gate(int on) {               // 0 ok; the guard stays in (with the flag 0 it is the original)
+    uint8_t f = on ? 1 : 0;
+    if (!on) { wr(WG_FLAG, &f, 1); if (g_wg_in) L("foot wheel: off"); return 0; }
+    if (!g_wg_in) {
+        uint8_t cur[36];
+        if (code_rw(WG_SITE, cur, sizeof cur, 0)) { L("foot wheel: site unreadable"); return -1; }
+        if (!memcmp(cur, WG_ORIG, sizeof cur)) {
+            if (wr(WG_FLAG, &f, 1) || code_rw(WG_SITE, (void *)WG_NEW, sizeof WG_NEW, 1) ||
+                code_rw(WG_SITE, cur, sizeof cur, 0) || memcmp(cur, WG_NEW, sizeof cur)) { L("foot wheel: guard write failed"); return -1; }
+            L("foot wheel: guard in (%llx)", (unsigned long long)WG_SITE);
+        } else if (memcmp(cur, WG_NEW, sizeof cur)) { L("foot wheel: unexpected bytes at %llx: not changed", (unsigned long long)WG_SITE); return -1; }
+        g_wg_in = 1;
+    }
+    if (wr(WG_FLAG, &f, 1)) return -1;
+    L("foot wheel: on (hold d-pad left; the game re-reads it when the on-foot actions are rebuilt)");
+    return 0;
+}
+static void wheel_gate_out(void) {
+    uint8_t z = 0, cur[36];
+    if (!g_wg_in) return;
+    wr(WG_FLAG, &z, 1);
+    if (!code_rw(WG_SITE, cur, sizeof cur, 0) && !memcmp(cur, WG_NEW, sizeof cur)) code_rw(WG_SITE, (void *)WG_ORIG, sizeof WG_ORIG, 1);
+    g_wg_in = 0;
+    L("foot wheel: guard out");
+}
+
+// ---- a script native through FruitBasket's script-thread hook (phoned's nt.asm NCREQ block) ----
+// Diagnostic for pedswap: handler fn(ctx) runs on the game's script thread; 0 ok (ret filled), < 0 failed.
+#define NC_REQ   0xE7C2E40ull
+#define NC_ARGC  0xE7C2E44ull
+#define NC_FN    0xE7C2E48ull
+#define NC_RET   0xE7C2E50ull
+#define NC_ARGS  0xE7C2650ull
+int game_native(uint64_t fn, int argc, const uint64_t *args, uint64_t ret[3]) {
+    if (argc < 0 || argc > 16 || !fn) return -1;
+    uint32_t r = r32(NC_REQ);
+    if (r == 1 || r == 2) return -2;            // one in flight
+    uint64_t z[3] = {0};
+    if (wr(NC_RET, z, sizeof z) || (argc && wr(NC_ARGS, args, 8ull * argc)) || wr(NC_FN, &fn, 8)) return -3;
+    uint32_t n = (uint32_t)argc, one = 1;
+    if (wr(NC_ARGC, &n, 4) || wr(NC_REQ, &one, 4)) return -3;
+    for (int i = 0; i < 100; i++) {
+        struct timespec ts = { 0, 10000000 }; nanosleep(&ts, NULL);
+        if (r32(NC_REQ) == 3) { rd(NC_RET, ret, 24); return 0; }
+    }
+    uint32_t zero = 0;
+    if (r32(NC_REQ) == 1) wr(NC_REQ, &zero, 4);   // never picked up: withdraw it
+    return -4;
 }

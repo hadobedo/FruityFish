@@ -40,7 +40,7 @@ static pid_t g_pid;
 static void (*g_log)(const char *fmt, ...);
 static int16_t g_q[QCAP * 2];
 static atomic_long g_rd, g_wr;        // frames, monotonic
-static atomic_int g_flush, g_paused, g_active, g_state, g_ours, g_divert, g_tee, g_on, g_game, g_gpause;
+static atomic_int g_flush, g_paused, g_active, g_state, g_ours, g_divert, g_tee, g_on, g_game, g_gpause, g_inveh;
 static pthread_mutex_t g_qm = PTHREAD_MUTEX_INITIALIZER;   // pop() and pt_take() (two consumers)
 #define TCAP 16384                    // tee ring, frames (~0.34 s)
 static int16_t g_tq[TCAP * 2];
@@ -71,7 +71,8 @@ int pt_state(void) { return atomic_load(&g_state); }
 int pt_ours(void) { return atomic_load(&g_ours); }
 int pt_radio_on(void) { return atomic_load(&g_on); }
 int pt_paused(void) { return atomic_load(&g_paused); }
-int pt_game_car(void) { return atomic_load(&g_game); }
+int pt_game_car(void) { return atomic_load(&g_game) && atomic_load(&g_inveh); }   // (headphones on foot play the station too)
+int pt_in_vehicle(void) { return atomic_load(&g_inveh); }
 int pt_game_paused(void) { return atomic_load(&g_gpause); }
 static atomic_int g_dump;
 void pt_dump(void) { atomic_store(&g_dump, 1); }
@@ -543,6 +544,9 @@ static void *thread(void *arg) {
                 uint64_t cur = rq(robj + 0xF68);
                 if (on != atomic_load(&g_on) && g_log) g_log("passthru: radio %s, tuned 0x%lx", on ? "on" : "off", (unsigned long)cur);
                 atomic_store(&g_on, on);
+                uint8_t iv = 0; rd(robj + 0x1007, &iv, 1);   // (game fact: bit 0 = the player is in the radio object's vehicle)
+                if ((iv & 1) != atomic_load(&g_inveh) && g_log) g_log("passthru: %s", iv & 1 ? "in a vehicle" : "on foot");
+                atomic_store(&g_inveh, iv & 1);
                 uint64_t only = atomic_load(&g_only);
                 if (only && on && cur && cur != only) station = 0;   // tuned to another station (cur 0 = leaving the car: keep it)
                 if (on && cur && cur != station && (!only || cur == only)) { station = cur; if (g_log) g_log("passthru: station 0x%lx", (unsigned long)cur); }

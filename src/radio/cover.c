@@ -12,6 +12,7 @@
 
 #include "cover.h"
 #include "game.h"
+#include "passthru.h"
 #include "../jellyfin/jf.h"
 #include "../net/net.h"
 
@@ -178,7 +179,7 @@ static void *thread(void *arg) {
             if (r == 0) { bc7_encode(rgba, bc7); game_icon_set(bc7); if (g_log) g_log("cover: album art on the wheel icon"); }
             else { game_icon_set(NULL); if (g_log) g_log("cover: none for this track (%d): the game's icon", r); }
         }
-        if (++tick >= 10) { tick = 0; game_icon_tick(); }
+        if (++tick >= 10) { tick = 0; if (!pt_game_paused()) game_icon_tick(); }   // (no texture writes while the game is paused)
         usleep(100000);
     }
     return arg;

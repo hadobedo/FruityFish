@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """FruityFish: a Jellyfin client: the radio's remote (a FruitBasket app: FruitBasket/docs/apps.md). Pages: 0 Now Playing, 1 Up Next (the
-queue, then what plays after), 2 Library (every track; Cross plays, + queues), tab bar at the bottom.
+queue, then what plays after), 2 Library (every track; Cross plays, + queues), 3 Radio (the game's stations;
+Cross tunes the vehicle), tab bar at the bottom; 4 Settings.
 Values (set by app.c): INT(0) elapsed ms, INT(1) length ms, INT(2) bit 0 playing, bit 1 shuffle, bit 2 Triangle opens us,
 bit 3 the home screen widget is shown;
 TEXT(0) title, TEXT(1) artist; the list of the page on screen in two labels over each other, "~n~" between lines:
@@ -25,7 +26,7 @@ def bit(b, on=True): return [v for v in range(256) if bool(v & b) == on]   # the
 PLAYING, PAUSED, SHUF_ON, SHUF_OFF, TRI_ON, TRI_OFF = bit(1), bit(1, False), bit(2), bit(2, False), bit(4), bit(4, False)
 WIDGET_ON, FOOT_ON, PADCAR_ON, POCKET_ON = bit(8), bit(16), bit(32), bit(64)
 
-TABS = ['Now Playing', 'Up Next', 'Library']
+TABS = ['Now Playing', 'Up Next', 'Library', 'Radio']
 TAB_H = 120
 ROWS = 7                      # list rows per screen (app.c ROWS)
 # The list is one label (TEXT(2), two lines per row: title, artist) over ROWS focusable rows, so a row must be exactly
@@ -42,7 +43,7 @@ def tab_bar():
         cur = app.current_page == i
         mark = [rect('RECT_TabMark', color=ACCENT, lp=LP(w - 120, 6, ha='HALIGN_CENTER', va='VALIGN_TOP'))] if cur else []   # (none on the
         look = [rect('RECT_TabHi', color=CARD, lp=FILL(), binding=focus_binding())] + mark + [                   # others: the bar's line shows)
-                label('TXT_Tab', t, 'WIDGET_SUBHEADER_TEXT', CENTER(), color=WHITE if cur else MUTED, size=34)]
+                label('TXT_Tab', t, 'WIDGET_SUBHEADER_TEXT', CENTER(), color=WHITE if cur else MUTED, size=30)]
         items.append(panel('TAB_%d_%d' % (app.current_page, i), look, LP(w, TAB_H), page_link(i, app.current_page)))
     sf = set_focus(app.current_page) if app.current_page < len(TABS) else None
     tabs = stack('STACK_Tabs', items, LP(ha='HALIGN_CENTER'), horizontal=True, padding=0,
@@ -52,7 +53,7 @@ def tab_bar():
 
 # The icon: icon.png (our own J on a purple gradient; not Jellyfin's logo - see their branding rules), or FF_ICON
 
-SETTINGS = 3                  # the Settings page (top right; not a tab)
+SETTINGS = 4                  # the Settings page (top right; not a tab)
 def header_items():
     """About at the top left, Settings at the top right; Back on those two pages."""
     p = app.current_page
@@ -228,6 +229,12 @@ def library():
     refresh = stack('STACK_Refresh', [button('FF_REFRESH', 'Refresh library', 340, 80, size=34)], LP(ha='HALIGN_CENTER'),
                     horizontal=True, behaviors=[row_nav()])
     return stack('STACK_Library', [track_list(True), refresh], LP(m=(0, 16, 0, 0)), padding=8)
+
+@app.page(3)
+def radio_page():
+    """The game's radio stations (the wheel's, in its order). Cross tunes the vehicle's radio (app.c: "tune <i>").
+    The same rows as the lists: station names in TEXT(2), "Playing" / the result in TEXT(3)."""
+    return stack('STACK_Radio', [heading('Game radio'), track_list(False)], LP(), padding=8)
 
 if __name__ == '__main__':
     app.main()

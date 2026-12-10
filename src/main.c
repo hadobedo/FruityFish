@@ -105,6 +105,7 @@ static void load_settings(void) {
         else if (!strncmp(l, "mode=", 5)) g_mode_car = strncmp(l + 5, "always", 6) != 0;
         else if (!strncmp(l, "track_notify=", 13)) g_track_notify = atoi(l + 13) != 0;
         else if (!strncmp(l, "attach_after=", 13)) g_attach_after = atoi(l + 13);
+        else if (!strncmp(l, "skip=", 5)) { snprintf(g_skip, sizeof g_skip, "%.7s", l + 5); g_skip[strcspn(g_skip, "\r\n")] = 0; }
         else if (!strncmp(l, "station=", 8)) g_station_mode = strncmp(l + 8, "tuned", 5) != 0;
         else if (!strncmp(l, "foot=", 5)) g_foot = atoi(l + 5) != 0;
         else if (!strncmp(l, "foot_out=", 9)) g_foot_out = out_of(l + 9);
@@ -365,6 +366,7 @@ static int do_cmd(const char *c) {
     if (!strncmp(c, "pcap", 4)) { pt_pcap(); return C_NONE; }
     if (!strncmp(c, "capture", 7)) { spk_capture(); return C_NONE; }
     if (!strncmp(c, "voices", 6)) { pt_watch(atoi(c + 6) > 0 ? atoi(c + 6) : 60); return C_NONE; }
+    if (!strncmp(c, "tunediag", 8)) { if (g_game_ok) game_tune_diag(); return C_NONE; }
     if (!strncmp(c, "trackinfo", 9)) { if (g_game_ok) game_track_diag(); return C_NONE; }
     if (!strncmp(c, "pause", 5)) { g_user_pause = 1; apply_pause(); notify("%s paused", APP_NAME); }
     else if (!strncmp(c, "resume", 6)) { g_user_pause = 0; apply_pause(); notify("%s playing", APP_NAME); }
@@ -570,7 +572,7 @@ static int poll_cmd(void) {
         if (n > 127) n = 127;
         c[n] = 0;
         while (n && (c[n - 1] == '\n' || c[n - 1] == '\r')) c[--n] = 0;
-        if (strncmp(c, "np", 2) && strncmp(c, "status", 6) && strncmp(c, "spk", 3) && strncmp(c, "gs", 2) && strcmp(c, "jf")) L("ctl: %s", c);
+        if (strncmp(c, "np", 2) && strncmp(c, "status", 6) && strncmp(c, "spk", 3) && strncmp(c, "gs", 2) && strcmp(c, "jf") && strcmp(c, "stations")) L("ctl: %s", c);
         char a[1400];
         int m = -1;
         if (!strcmp(c, "jf")) m = snprintf(a, sizeof a, "%s", jf_status());
@@ -584,6 +586,34 @@ static int poll_cmd(void) {
             else m = snprintf(a, sizeof a, "-");
         }
         else if (!strncmp(c, "np", 2) || !strncmp(c, "upnext", 6) || !strncmp(c, "lib", 3)) m = list_reply(c, a, sizeof a);
+        else if (!strcmp(c, "stations")) {   // station picker: "<tuned index> <count>\n<name>\t<name>..." or "-"
+            static char nm[1400]; int cur, k = g_game_ok ? game_stations(nm, sizeof nm, &cur) : -1;
+            m = k < 0 ? snprintf(a, sizeof a, "-") : snprintf(a, sizeof a, "%d %d\n%s", cur, k, nm);
+        }
+        else if (!strncmp(c, "nat ", 4)) {   // diagnostic: "nat <handler hex> [args: hex, or float with f suffix]" -> "ok r0 r1 r2" / "err n"
+            uint64_t fn, args[16], ret[3]; int n = 0; char *p = c + 4, *e;
+            fn = strtoull(p, &e, 16); p = e;
+            while (n < 16) {
+                while (*p == ' ') p++;
+                if (!*p) break;
+                char *q = p; while (*q && *q != ' ') q++;
+                if (q > p && q[-1] == 'f') { float f = strtof(p, NULL); uint32_t u; memcpy(&u, &f, 4); args[n++] = u; }
+                else args[n++] = strtoull(p, NULL, 16);
+                p = q;
+            }
+            int k = g_game_ok ? game_native(fn, n, args, ret) : -9;
+            if (k) m = snprintf(a, sizeof a, "err %d", k);
+            else m = snprintf(a, sizeof a, "ok %llx %llx %llx", (unsigned long long)ret[0], (unsigned long long)ret[1], (unsigned long long)ret[2]);
+            L("nat %llx (%d args): %.*s", (unsigned long long)fn, n, m, a);
+        }
+        else if (!strncmp(c, "footradio", 9)) {   // the game's on-foot radio: "footradio on|off" -> "ok" / "err"
+            int k = g_game_ok ? game_foot_radio(strstr(c + 9, "off") == NULL) : -9;
+            m = snprintf(a, sizeof a, k ? "err" : "ok");
+        }
+        else if (!strncmp(c, "tune ", 5)) {   // station picker: "ok", or "err <why>" (car: no vehicle radio / foot: no on-foot radio)
+            int k = g_game_ok ? game_tune(atoi(c + 5), 1) : -9;
+            m = snprintf(a, sizeof a, k ? "err %s" : "ok", k == -2 ? "vehicle" : k == -9 ? "game" : "failed");
+        }
         else if (!strncmp(c, "diag", 4)) m = diag(a, sizeof a);
         else if (!strncmp(c, "spk", 3))   // the speaker settings (phone app's Settings page)
             m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d", g_foot,
@@ -634,6 +664,7 @@ static int poll_game(void) {
         if (g_pad_car == 2 && g_game_ok && g_station && !hook_in && hook_tries < 20 && t - hook_t >= 3) {   // wanted; retried (a
             hook_t = t; hook_tries++;                                                                       // read can fail at start)
             if (!game_mute_hook(1)) { pt_mute_list(game_mute_list_addr()); hook_in = 1; }
+            else if (strchr(g_skip, 'm')) hook_tries = 20;
             else L("tv mute: no hook yet (try %d of 20), zeroing the rings meanwhile", hook_tries);
         }
         if (g_game_ok && g_station) {   // pocket radio: the art shows the game station the car plays
@@ -786,6 +817,7 @@ int main(void) {
     double age = game_age();
     if (age >= 0 && age < g_attach_after) {
         L("game: started %.0f s ago, attaching at %d s (attach_after)", age, g_attach_after);
+        if (g_skip[0]) L("game: leaving out %s (skip=: b song line, l label, i icon, m TV mute)", g_skip);
         while ((age = game_age()) >= 0 && age < g_attach_after) {
             for (int w = 0; w < 10; w++) { if (poll_cmd() == C_STOP) { L("stopped"); return 0; } usleep(100000); }
             if (!game_alive()) { L("game: gone before attaching"); return 0; }

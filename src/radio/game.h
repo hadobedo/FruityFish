@@ -37,3 +37,11 @@ int   game_station_now(char *station, size_t sn, char *title, size_t tn, char *a
 void  game_icon_set(const uint8_t *bc7);
 void  game_icon_tick(void);
 void  game_icon_station(uint64_t st);   // pocket radio: show this station's icon in ours (0: ours again)
+// Station picker: the wheel's stations (tab-separated names; *cur = tuned index or -1), the count or -1. game_tune
+// switches the player's radio (vehicle, or on foot with foot = 1) to wheel station idx: 0 ok. tunediag logs both radios.
+int   game_stations(char *out, size_t n, int *cur);
+int   game_tune(int idx, int foot);
+void  game_tune_diag(void);
+extern char g_skip[8];          // attach steps left out (radio.txt skip=): b l i m
+int   game_foot_radio(int on);       // the game's on-foot (headphones) radio on / off: 0 ok
+int   game_native(uint64_t fn, int argc, const uint64_t *args, uint64_t ret[3]);   // diagnostic (pedswap): 0 ok
