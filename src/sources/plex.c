@@ -197,7 +197,7 @@ static int p_load(src_log_fn log, const char *login, src_add_fn add, void *ud, i
     }
     free(v);
     if (!nsec) snprintf(g_status, sizeof g_status, "%s: no music library", g_c.server[0] ? g_c.server : g_c.url);
-    else snprintf(g_status, sizeof g_status, "%s: %d tracks%s", g_c.server[0] ? g_c.server : "server", n,
+    else snprintf(g_status, sizeof g_status, "%s: %d tracks%s", g_c.server[0] ? g_c.server : g_c.url, n,
                   skipped ? " (AAC / ALAC files left out)" : "");
     if (log) log("plex: %s, %d sections, %d left out (format)", g_status, nsec, skipped);
     return nsec ? n : -1;

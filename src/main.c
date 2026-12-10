@@ -330,6 +330,8 @@ static void apply_pause(void) {
 static int g_ctl = -1;
 static double g_cmd_t;
 
+static void src_set(const source *x, int on);
+static const char *src_result(const source *x);
 static int do_cmd(const char *c) {
     if (!strncmp(c, "mode", 4)) {   // accepted for compatibility: the radio plays only where the game's radio does
         const char *m = c + 4; while (*m == ' ') m++;
@@ -388,12 +390,15 @@ static int do_cmd(const char *c) {
         { const char *sp = strchr(f, ' '), *tb = strchr(f, '\t'); const source *x;
           if (sp && (!tb || sp < tb) && (x = src_by_id(f, (size_t)(sp - f)))) { ls = x; f = sp + 1; } }
         if (c[5] != ' ') jf_error("invalid Jellyfin login fields");
-        else if (!reload_library(ls, f)) {
-            g_title[0] = g_song[0] = 0;
-            g_outf = g_lastq = 0;
-            write_nowplaying("");
-            update_label();
-            return C_JUMP;
+        else {
+            if (!src_enabled(ls)) src_set(ls, 1);   // (signing in to a source turns it on)
+            if (!reload_library(ls, f)) {
+                g_title[0] = g_song[0] = 0;
+                g_outf = g_lastq = 0;
+                write_nowplaying("");
+                update_label();
+                return C_JUMP;
+            }
         }
         return C_NONE;
     }
@@ -522,47 +527,107 @@ static void web_send(int s, const char *type, const char *b, int n) {
     char hd[200]; int hl = snprintf(hd, sizeof hd, "HTTP/1.0 200 OK\r\nContent-Type: %s\r\nCache-Control: no-store\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", type, n);
     send(s, hd, hl, 0); send(s, b, n, 0);
 }
-// One small form. R2 on the PS5 keyboard submits: with a field still empty the page moves to it instead (R2 = Next).
-// After Sign in the page asks /status until the radio answers, shows the result and, signed in, tries to close itself.
+// The sources page: a card per source (sources/), each with its switch and status (GET /src, polled). Jellyfin's
+// card has the sign-in form (R2 on the PS5 keyboard submits: with a field still empty the page moves to it
+// instead), Plex's the plex.tv/link code, Local files where to put them and a rescan.
+static const char WEB_PAGE[] =
+    "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width'><title>" APP_NAME "</title>"
+    "<style>body{background:#101114;color:#eee;font:24px sans-serif;margin:0;display:flex;justify-content:center}"
+    "main{width:min(720px,92vw);margin:5vh 0}h1{color:#e88ab4;font-size:34px;margin:0 0 18px}"
+    ".c{background:#17181c;border:2px solid #24262c;border-radius:18px;padding:18px 22px;margin:0 0 18px}"
+    ".h{display:flex;align-items:center;justify-content:space-between}.h b{font-size:28px}"
+    ".st{color:#aaa;margin:6px 0 4px;min-height:30px}.ok{color:#8fe3a0}.er{color:#ff8f8f}"
+    "input{display:block;width:100%%;box-sizing:border-box;font:24px sans-serif;padding:12px;margin:10px 0 0;border-radius:10px;"
+    "border:2px solid #333;background:#1c1d22;color:#fff}input:focus,button:focus{border-color:#e88ab4;outline:0}"
+    "button{font:24px sans-serif;padding:12px 26px;border:2px solid transparent;border-radius:30px;background:#e88ab4;color:#111;margin:12px 10px 0 0}"
+    "button.g{background:#2a2c33;color:#eee}.sw{min-width:110px;margin:0}.off{background:#2a2c33;color:#999}"
+    ".code{font:bold 56px monospace;letter-spacing:10px;color:#fff;margin:8px 0}details{margin-top:8px;color:#aaa}"
+    "small{color:#888}</style></head><body><main><h1>Music sources</h1>"
+    "<div class=c id=c-jellyfin><div class=h><b>Jellyfin</b><button class=sw>On</button></div><div class=st></div>"
+    "<form id=jf autocomplete=off><input name=url placeholder='Server, e.g. 192.168.1.10:8096' value=\"%s\" autocapitalize=off enterkeyhint=next>"
+    "<input name=user placeholder=Username value=\"%s\" autocapitalize=off enterkeyhint=next>"
+    "<input name=pass type=password placeholder=Password enterkeyhint=go><button>Sign in</button></form></div>"
+    "<div class=c id=c-plex><div class=h><b>Plex</b><button class=sw>On</button></div><div class=st></div>"
+    "<div id=px></div><button id=pl>Link with plex.tv</button><button id=pf class=g>Forget</button>"
+    "<details><summary>Server address and token instead</summary><form id=pm autocomplete=off>"
+    "<input name=url placeholder='Server, e.g. 192.168.1.10:32400' autocapitalize=off enterkeyhint=next>"
+    "<input name=token placeholder='X-Plex-Token' autocapitalize=off enterkeyhint=go><button>Use this server</button></form></details></div>"
+    "<div class=c id=c-local><div class=h><b>Local files</b><button class=sw>On</button></div><div class=st></div>"
+    "<small>MP3, FLAC, WAV or Ogg in " DATA_DIR "/music/ (FTP) or a music folder on a USB drive. Folders become albums: "
+    "Artist/Album/01 Title.flac.</small><br><button id=lr class=g>Scan again</button></div>"
+    "<small>Changes apply right away. Press the PS button to go back to the game.</small></main>"
+    "<script>function $(q,e){return(e||document).querySelector(q)}"
+    "function rq(m,u,b,f){var x=new XMLHttpRequest();x.open(m,u);x.onload=function(){f&&f(x.responseText)};"
+    "x.onerror=function(){f&&f('error The radio is not answering')};x.send(b||null)}"
+    "function say(id,t,c){var e=$('#c-'+id+' .st');e.textContent=t;e.className='st '+(c||'')}"
+    "var busy={};function refresh(){rq('GET','/src?'+Date.now(),0,function(t){t.split('\\n').forEach(function(l){"
+    "var f=l.split('\\t');if(f.length<4||busy[f[0]])return;var c=$('#c-'+f[0]);if(!c)return;var on=f[1]=='1',sw=$('.sw',c);"
+    "sw.textContent=on?'On':'Off';sw.className='sw'+(on?'':' off');sw.dataset.on=on?1:0;"
+    "say(f[0],on?(+f[2]>=0?f[2]+' tracks \\u2014 ':'')+f[3].replace(/^(ok|error|err) /,''):'Off',on&&+f[2]>0?'ok':on&&+f[2]<0?'er':'')})})}"
+    "document.querySelectorAll('.sw').forEach(function(b){b.onclick=function(){var id=b.closest('.c').id.slice(2);"
+    "say(id,'Loading\\u2026');rq('POST','/toggle','id='+id+'&on='+(b.dataset.on=='1'?0:1),function(){setTimeout(refresh,1500)})}});"
+    "function wait(id,ok){busy[id]=1;rq('GET','/status?'+Date.now(),0,function(t){if(t.indexOf('wait')==0)return setTimeout(function(){wait(id,ok)},700);"
+    "busy[id]=0;if(t.indexOf('ok')==0){say(id,ok,'ok');setTimeout(refresh,800)}else say(id,t.replace(/^(error|err) /,''),'er')})}"
+    "var f=$('#jf'),i=f.querySelectorAll('input');f.onsubmit=function(e){e.preventDefault();"
+    "for(var k=0;k<2;k++)if(!i[k].value.trim()){i[k].focus();return}if(!i[2].value&&document.activeElement!==i[2]){i[2].focus();return}"
+    "var u=i[0].value.trim();if(!/^https?:\\/\\//i.test(u))u='http://'+u;say('jellyfin','Signing in\\u2026');"
+    "rq('POST','/login','url='+encodeURIComponent(u)+'&user='+encodeURIComponent(i[1].value.trim())+'&pass='+encodeURIComponent(i[2].value),"
+    "function(){wait('jellyfin','Signed in \\u2713')})};"
+    "var pm=$('#pm'),pi=pm.querySelectorAll('input');pm.onsubmit=function(e){e.preventDefault();if(!pi[0].value.trim()){pi[0].focus();return}"
+    "if(!pi[1].value.trim()){pi[1].focus();return}var u=pi[0].value.trim();if(!/^https?:\\/\\//i.test(u))u='http://'+u;say('plex','Connecting\\u2026');"
+    "rq('POST','/plex/login','url='+encodeURIComponent(u)+'&token='+encodeURIComponent(pi[1].value.trim()),function(){wait('plex','Connected \\u2713')})};"
+    "var px=$('#px'),pt=0;$('#pl').onclick=function(){busy.plex=1;say('plex','Asking plex.tv for a code\\u2026');rq('POST','/plex/pin',0,function(t){"
+    "if(t.indexOf('code ')){busy.plex=0;return say('plex',t.replace(/^err /,''),'er')}"
+    "px.innerHTML='<div>On your phone or computer, open <b>plex.tv/link</b> and enter</div><div class=code></div>';$('.code',px).textContent=t.slice(5);"
+    "say('plex','Waiting for plex.tv\\u2026');clearTimeout(pt);(function poll(){rq('POST','/plex/poll',0,function(t){"
+    "if(t.indexOf('wait')==0){pt=setTimeout(poll,2500);return}px.innerHTML='';busy.plex=0;"
+    "if(t.indexOf('ok')==0){say('plex','Linked to '+t.slice(3)+' \\u2713 Loading the library\\u2026','ok');setTimeout(refresh,3000)}else say('plex',t.replace(/^err /,''),'er')})})()})};"
+    "$('#pf').onclick=function(){clearTimeout(pt);px.innerHTML='';busy.plex=0;rq('POST','/plex/forget',0,function(){setTimeout(refresh,1000)})};"
+    "$('#lr').onclick=function(){say('local','Scanning\\u2026');busy.local=1;rq('POST','/rescan',0,function(){setTimeout(function(){busy.local=0;refresh()},2500)})};"
+    "refresh();setInterval(refresh,5000)</script></body></html>";
 static void web_reply(int s) {
-    char u[JF_URL_MAX * 6 + 1], n[JF_USER_MAX * 6 + 1], h[4600];
+    char u[JF_URL_MAX * 6 + 1], n[JF_USER_MAX * 6 + 1];
+    static char h[sizeof WEB_PAGE + sizeof u + sizeof n];
     html_esc(u, sizeof u, g_web_url); html_esc(n, sizeof n, g_web_user);
-    int b = snprintf(h, sizeof h,
-        "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width'><title>" APP_NAME "</title>"
-        "<style>body{background:#101114;color:#eee;font:26px sans-serif;margin:0;display:flex;justify-content:center}"
-        "form{width:min(640px,90vw);margin-top:8vh}h1{color:#e88ab4;font-size:34px;margin:0 0 20px}"
-        "input{display:block;width:100%%;box-sizing:border-box;font:26px sans-serif;padding:14px;margin:0 0 14px;border-radius:10px;"
-        "border:2px solid #333;background:#1c1d22;color:#fff}input:focus{border-color:#e88ab4;outline:0}"
-        "button{width:100%%;font:28px sans-serif;padding:16px;border:0;border-radius:32px;background:#e88ab4;color:#111}"
-        "#m{min-height:34px;margin-top:16px;text-align:center}.ok{color:#8fe3a0}.er{color:#ff8f8f}</style></head><body>"
-        "<form id=f autocomplete=off><h1>Music server sign-in</h1>"
-        "<input name=url placeholder='Server, e.g. 192.168.1.10:8096' value=\"%s\" autocapitalize=off enterkeyhint=next>"
-        "<input name=user placeholder=Username value=\"%s\" autocapitalize=off enterkeyhint=next>"
-        "<input name=pass type=password placeholder=Password enterkeyhint=go>"
-        "<button>Sign in</button><div id=m></div></form>"
-        "<script>var f=document.getElementById('f'),m=document.getElementById('m'),i=f.querySelectorAll('input');"
-        "function say(t,c){m.textContent=t;m.className=c||''}"
-        "f.onsubmit=function(e){e.preventDefault();"
-        "for(var k=0;k<2;k++)if(!i[k].value.trim()){i[k].focus();return}"
-        "if(!i[2].value&&document.activeElement!==i[2]){i[2].focus();return}"
-        "var u=i[0].value.trim();if(!/^https?:\\/\\//i.test(u))u='http://'+u;"
-        "var b='url='+encodeURIComponent(u)+'&user='+encodeURIComponent(i[1].value.trim())+'&pass='+encodeURIComponent(i[2].value);"
-        "say('Signing in\\u2026');var x=new XMLHttpRequest();x.open('POST','/login');x.onload=poll;x.onerror=function(){say('The radio is not answering','er')};x.send(b)};"
-        "function poll(){var x=new XMLHttpRequest();x.open('GET','/status?'+Date.now());x.onload=function(){var t=x.responseText;"
-        "if(t.indexOf('wait')==0)return setTimeout(poll,700);"
-        "if(t.indexOf('ok')==0){say('Signed in \\u2713  Press the PS button to go back to the game.','ok');setTimeout(function(){window.close()},1500)}"
-        "else say('Could not sign in: '+t.replace(/^error /,''),'er')};x.onerror=function(){setTimeout(poll,1000)};x.send()}"
-        "</script></body></html>", u, n);
+    int b = snprintf(h, sizeof h, WEB_PAGE, u, n);
     web_send(s, "text/html; charset=utf-8", h, b);
 }
+static int src_list(char *a, size_t cap) {   // "<id>\t<on 0/1>\t<tracks, -1 = none>\t<status>" per source, one per line
+    int m = 0;
+    for (int i = 0; g_sources[i] && m < (int)cap; i++)
+        m += snprintf(a + m, cap - (size_t)m, "%s%s\t%d\t%d\t%s", i ? "\n" : "", g_sources[i]->id,
+                      src_enabled(g_sources[i]), g_src_n[i], g_sources[i]->status());
+    return m < (int)cap ? m : (int)cap - 1;
+}
+static void src_set(const source *x, int on) {   // enable / disable a source in sources= (the library: "reload")
+    char nl[64] = ""; size_t k = 0;
+    for (int i = 0; g_sources[i]; i++)
+        if (g_sources[i] == x ? on : src_enabled(g_sources[i])) k += (size_t)snprintf(nl + k, sizeof nl - k, "%s%s", k ? "," : "", g_sources[i]->id);
+    snprintf(g_srcs, sizeof g_srcs, "%s", nl); save_setting("sources", g_srcs);
+    L("sources: %s", g_srcs[0] ? g_srcs : "(none)");
+}
+static const char *src_result(const source *x) {   // "ok <status>" when x loaded, else "error <status>"
+    static char b[200]; int i = 0;
+    while (g_sources[i] && g_sources[i] != x) i++;
+    snprintf(b, sizeof b, "%s %s", g_sources[i] && g_src_n[i] >= 0 ? "ok" : "error", x->status());
+    return b;
+}
+static char g_web_job[16];   // a command to run once the reply is sent ("reload")
 static int web_poll(void) {   // C_JUMP after a sign-in (the library changed), else C_NONE
     if (g_web < 0) return C_NONE;
     int s = accept(g_web, NULL, NULL);
     if (s < 0) {
         if (g_web_login[0]) {
+            int plex = !strncmp(g_web_login, "login plex ", 11);
             int r = do_cmd(g_web_login); jf_wipe(g_web_login, sizeof g_web_login);
-            snprintf(g_web_res, sizeof g_web_res, "%s", jf_status()); g_web_state = 2;
+            snprintf(g_web_res, sizeof g_web_res, "%s", plex ? src_result(&src_plex) : jf_status()); g_web_state = 2;
             L("sign-in page: %s", !strncmp(g_web_res, "ok", 2) ? "signed in" : "sign-in failed");
+            return r;
+        }
+        if (g_web_job[0]) {
+            char j[sizeof g_web_job]; snprintf(j, sizeof j, "%s", g_web_job); g_web_job[0] = 0;
+            int r = do_cmd(j);
+            if (g_web_state == 1) { snprintf(g_web_res, sizeof g_web_res, "%s", src_result(&src_plex)); g_web_state = 2; }   // (a Plex sign-in waits for this load)
             return r;
         }
         return C_NONE;
@@ -589,6 +654,34 @@ static int web_poll(void) {   // C_JUMP after a sign-in (the library changed), e
         }
         jf_wipe(pass, sizeof pass);
         web_send(s, "text/plain", "sent", 4);
+    } else if (!strncmp(rq, "POST /plex/login", 16) && body) {   // the address and token by hand
+        char url[256], tok[200];
+        if (form_field(body, "url", url, sizeof url) || form_field(body, "token", tok, sizeof tok) || !url[0] || !tok[0]) {
+            snprintf(g_web_res, sizeof g_web_res, "error fill in the server and the token"); g_web_state = 2;
+        } else {
+            snprintf(g_web_login, sizeof g_web_login, "login plex %s\t%s", url, tok);
+            g_web_state = 1;
+        }
+        jf_wipe(tok, sizeof tok);
+        web_send(s, "text/plain", "sent", 4);
+    } else if (!strncmp(rq, "POST /plex/", 11)) {   // pin / poll / forget: plex.c's commands, answered here
+        char cmd[16] = "", a[200] = "";
+        sscanf(rq + 11, "%15[a-z]", cmd);
+        int reload = src_plex.ctl(cmd, a, (int)sizeof a);
+        if (strcmp(cmd, "poll") || strncmp(a, "wait", 4)) L("sign-in page: plex %s: %s", cmd, a);
+        if (reload) { if (!src_enabled(&src_plex)) src_set(&src_plex, 1); snprintf(g_web_job, sizeof g_web_job, "reload"); }
+        web_send(s, "text/plain; charset=utf-8", a, (int)strlen(a));
+    } else if (!strncmp(rq, "POST /toggle", 12) && body) {
+        char id[16], on[4];
+        const source *x = !form_field(body, "id", id, sizeof id) && !form_field(body, "on", on, sizeof on) ? src_by_id(id, strlen(id)) : NULL;
+        if (x) { src_set(x, on[0] == '1'); snprintf(g_web_job, sizeof g_web_job, "reload"); }
+        web_send(s, "text/plain", x ? "ok" : "err", x ? 2 : 3);
+    } else if (!strncmp(rq, "POST /rescan", 12)) {
+        snprintf(g_web_job, sizeof g_web_job, "reload");
+        web_send(s, "text/plain", "ok", 2);
+    } else if (!strncmp(rq, "GET /src", 8)) {
+        static char a[1400]; int m = src_list(a, sizeof a);
+        web_send(s, "text/plain; charset=utf-8", a, m);
     } else if (!strncmp(rq, "GET /status", 11)) {
         const char *t = g_web_state == 1 ? "wait" : g_web_state == 2 ? g_web_res : jf_status();
         web_send(s, "text/plain; charset=utf-8", t, (int)strlen(t));
@@ -635,23 +728,11 @@ static int poll_cmd(void) {
             if (!x || !x->ctl) m = snprintf(a, sizeof a, "err source");
             else { a[0] = 0; then_reload = x->ctl(sp + 1, a, (int)sizeof a); m = (int)strlen(a); L("%s: %s", x->id, a); }
         }
-        else if (!strcmp(c, "src")) {   // "<id>\t<on 0/1>\t<tracks, -1 = none>\t<status>" per source, one per line
-            m = 0;
-            for (int i = 0; g_sources[i] && m < (int)sizeof a; i++)
-                m += snprintf(a + m, sizeof a - (size_t)m, "%s%s\t%d\t%d\t%s", i ? "\n" : "", g_sources[i]->id,
-                              src_enabled(g_sources[i]), g_src_n[i], g_sources[i]->status());
-        }
+        else if (!strcmp(c, "src")) m = src_list(a, sizeof a);
         else if (!strncmp(c, "srcon ", 6) || !strncmp(c, "srcoff ", 7)) {   // enable / disable a source: "ok" (then "reload")
             int on = c[4] == 'n'; const char *id = c + (on ? 6 : 7); const source *x = src_by_id(id, strlen(id));
-            if (!x) m = snprintf(a, sizeof a, "err source");
-            else {
-                char nl[64] = ""; size_t k = 0;
-                for (int i = 0; g_sources[i]; i++)
-                    if (g_sources[i] == x ? on : src_enabled(g_sources[i])) k += (size_t)snprintf(nl + k, sizeof nl - k, "%s%s", k ? "," : "", g_sources[i]->id);
-                snprintf(g_srcs, sizeof g_srcs, "%s", nl); save_setting("sources", g_srcs);
-                L("sources: %s", g_srcs);
-                m = snprintf(a, sizeof a, "ok");
-            }
+            if (x) src_set(x, on);
+            m = snprintf(a, sizeof a, x ? "ok" : "err source");
         }
         else if (!strncmp(c, "status", 6))
             m = snprintf(a, sizeof a, "%s %d/%d vol %d mode %s %s", state_str(),
