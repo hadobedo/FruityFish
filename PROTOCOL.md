@@ -27,6 +27,9 @@ compatible with the GTA6-FM-jellyfin radio it replaces.
 | `srcon <id>` / `srcoff <id>` | `ok` or `err source`: turn a source on or off in `sources=` (send `reload` to apply) |
 | `srcctl plex pin` | `code <XXXX>` to enter at plex.tv/link, or `err <reason>` |
 | `srcctl plex poll` | `wait`, `ok <server name>` (the library reloads) or `err <reason>`. Poll every 2–3 s after `pin` |
+| `albums <off> <n> [<artist>]` | `<total>`, then `a<album>\t<name>\t<artist · n tracks>` lines (all albums by name, or one artist's) |
+| `artists <off> <n>` | `<total>`, then `r<artist>\t<name>\t<n albums · n tracks>` lines |
+| `album <album> <off> <n>` | `<total>`, then `t<k> <track>\t<title>\t<no · artist>` lines (k: its place in the album) |
 | `srcctl plex forget` | `ok`: drops the Plex server and token (the library reloads) |
 | `spk` | `foot <0\|1> out <tv\|pad\|both> padcar <0\|1\|2> vol <0..100> sync <ms> svc <0\|1> carlead <ms> pocket <0\|1> mode <0\|1\|2> radio <-1\|0\|1>`: speaker settings; mode 0 game radio only, 1 on foot, 2 the car's copy to the controller |
 | `gs` | the game station a car plays: `<elapsed ms> <length ms> <station>\t<title>\t<artist>`, or `-` |
@@ -57,6 +60,8 @@ compatible with the GTA6-FM-jellyfin radio it replaces.
 | `mode car\|always` | stored and reported; no effect |
 | `reload` | fetch the library again; the playing track and the queue are kept (matched by item id) |
 | `login <url>\t<username>\t<password>` | sign in, save the token, and replace the library and queue on success |
+| `playalbum <album> <k>` | play the album's track k; the rest of the album replaces the queue |
+| `enqueuealbum <album>` | add the whole album to the queue |
 | `login plex <url>\t<token>` | use a Plex server by address and `X-Plex-Token` (saved to `plex.txt`) |
 | `foot [on\|off]` / `pocket [on\|off]` | play on foot (one setting: `pocket` = `foot`); no argument toggles |
 | `footout tv\|pad\|both` | on foot: the TV, the controller speaker or both |
