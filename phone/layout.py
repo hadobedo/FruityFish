@@ -1,258 +1,281 @@
 #!/usr/bin/env python3
-"""FruityFish: the radio's remote (a FruitBasket app: FruitBasket/docs/apps.md). Pages: 0 Now Playing, 1 Up Next (the
-queue, then what plays after), 2 Library (Songs / Albums / Artists, a < > row: Cross plays or opens, + queues; inside
-an artist or album a Back row first), 3 Radio (the game's stations; Cross tunes the vehicle), tab bar at the bottom;
-4 Settings; 5 Sources (from Settings: Jellyfin, Plex, Local files; Cross turns one on or off).
-Values (set by app.c): INT(0) elapsed ms, INT(1) length ms, INT(2) bit 0 playing, bit 1 shuffle, bit 2 Triangle opens us,
-bit 3 the home screen widget is shown;
-TEXT(0) title, TEXT(1) artist; the list of the page on screen in two labels over each other, "~n~" between lines:
-TEXT(2) white (per row "title~n~ ", then a blank line and the range line), TEXT(3) grey (per row " ~n~artist"). Inline
-color codes (~c~, ~m~, ~COLOR_GREY~...) did not change the color on the console, and shifted the rows."""
+"""FruityMusic: the radio's remote (a FruitBasket app: FruitBasket/docs/apps.md), after the iOS 7 Music app (as
+FruitBasket after Cydia): an icon tab bar, a nav bar with the page's title, grouped tables. Dark, or light (the variant).
+Pages: tabs 0 Now Playing, 1 Library, 3 Up Next, 4 Radio; 2 Browse (from the Library: Artists / Albums / Songs, an
+artist's albums, an album's tracks: app.c switches what it lists), 5 Settings (top right), 6 Sources.
+Values (app.c):
+  INT(0) / INT(1): the track's elapsed / length ms (Settings: the controller delay and its max)
+  INT(2) (STATE): bit 0 playing, 1 shuffle, 2 Triangle opens us, 3 the home screen widget, 4 radio on foot, 5 the controller in
+         the car, 6 pocket radio, 7 the car: the controller alone
+  TEXT(0) title, TEXT(1) artist (also the home screen card's)
+  lists (Browse, Up Next, Radio, Sources): TEXT(2) the rows' first lines (white), TEXT(3) their second lines (gray), TEXT(5)
+         the right column (a track's length, >, "Playing"); "~n~" between lines, the range line under the rows
+  Now Playing: TEXT(2) where it plays, TEXT(4) the volume; Library: TEXT(2) what the sources have; Browse: TEXT(4) its title;
+  Settings: TEXT(2) the sources, TEXT(4) the controller delay, TEXT(5) on foot's output"""
 import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.environ.get('FRUITBASKET') or os.path.join(HERE, '../FruitBasket'), 'sdk/layout'))   # the SDK
 from phonekit import App
+from phonekit.app import text_w
 from phonekit.ui import *
 import phonekit.ui as ui
 from author import ABOUT, CREDITS
 
+K = 2.7
+def pt(v): return int(round(v * K))
+DARK = dict(BG='COLOR_PURE_BLACK', CELL='COLOR_BACKGROUND_XDARK', HAIR='COLOR_GRAY_XDARK', HILITE='COLOR_GRAY_XDARK',
+            INK='COLOR_PURE_WHITE', GRAY='COLOR_TEXT_LIGHT_EMPHASIS_MEDIUM', DIM='COLOR_TEXT_LIGHT_EMPHASIS_LOW')
+LIGHT = dict(BG='COLOR_BACKGROUND_LIGHT', CELL='COLOR_PURE_WHITE', HAIR='COLOR_GRAY_XLIGHT', HILITE='COLOR_GRAY_XXLIGHT',
+             INK='COLOR_PURE_BLACK', GRAY='COLOR_TEXT_DARK_EMPHASIS_MEDIUM', DIM='COLOR_TEXT_DARK_EMPHASIS_MEDIUM')
+ACCENT = 'COLOR_PHONE_OS_RED'   # (the game's own phone apps use it)
+TAB_GRAY = 'COLOR_GRAY_MID'
+globals().update(DARK)
+DARK_ON = True
+
 ART = 'audio_mix_the_vault'   # The Vault's wheel icon: the radio paints the current track's cover into it
-ACCENT = 'COLOR_THEME_ACCENT_PRIMARY'; CARD = 'COLOR_GRAY_XDARK'; MUTED = 'COLOR_TEXT_LIGHT_EMPHASIS_LOW'
-MED = 'COLOR_TEXT_LIGHT_EMPHASIS_MEDIUM'; WHITE = 'COLOR_PURE_WHITE'
-STATE = INT(2)                # bit 0 playing, bit 1 shuffle, bit 2 Triangle on the home screen opens FruityFish, bit 3 widget shown,
-                              # bit 5 controller speaker in the car (bit 4: radio on foot, set; no switch shows it),
-                              # bit 6 pocket radio (Now Playing shows the game station the car plays), bit 7 the car: the controller
-                              # alone (the TV silent; bit 5 set too)
-def bit(b, on=True): return [v for v in range(256) if bool(v & b) == on]   # the values where one bit of STATE is (not) set
-PLAYING, PAUSED, SHUF_ON, SHUF_OFF, TRI_ON, TRI_OFF = bit(1), bit(1, False), bit(2), bit(2, False), bit(4), bit(4, False)
-WIDGET_ON, FOOT_ON, PADCAR_ON, POCKET_ON = bit(8), bit(16), bit(32), bit(64)
+STATE = INT(2)
+V8 = range(256)
+def bit(b, on=True): return [v for v in V8 if bool(v & b) == on]
+PLAYING, PAUSED, SHUF_ON, SHUF_OFF, TRI_ON, WIDGET_ON = bit(1), bit(1, False), bit(2), bit(2, False), bit(4), bit(8)
 
-TABS = ['Now Playing', 'Up Next', 'Library', 'Radio']
-TAB_H = 120
-ROWS = 7                      # list rows per screen (app.c ROWS)
-# The list is one label (TEXT(2), two lines per row: title, artist) over ROWS focusable rows, so a row must be exactly
-# two of its lines tall. A line of game text is ~1.34 x the point size (measured on the console: 51 units at 38 pt).
-LIST_PT = 38
-LINE = 51
-ROW_H = 2 * LINE
-W = 800                       # list width
+NOW, LIBRARY, BROWSE, UPNEXT, RADIO, SETTINGS, SOURCES = 0, 1, 2, 3, 4, 5, 6
+TITLES = {NOW: 'Now Playing', LIBRARY: 'Library', UPNEXT: 'Up Next', RADIO: 'Radio', SETTINGS: 'Settings', SOURCES: 'Sources'}
+TABS = [(NOW, 'Now Playing', 'now'), (LIBRARY, 'Library', 'library'), (UPNEXT, 'Up Next', 'upnext'), (RADIO, 'Radio', 'radio')]
+TAB_H = pt(49)
+ROWS = 6                      # list rows (app.c ROWS)
+LIST_PT = 36; LINE = 48       # a line of game text is ~1.34 x the point size
+ROW_H = 2 * LINE + 24         # title, its second line, a gap
+W = 864
+X = pt(15)                    # the left inset of cells and rows
 
+# ---- drawn icons (white masks, tinted where used) ----
+def glyph(kind):
+    from PIL import Image, ImageDraw
+    S = 512; im = Image.new('RGBA', (S, S), (0, 0, 0, 0)); d = ImageDraw.Draw(im); w = (255, 255, 255, 255); L = 34
+    if kind == 'now':          # a play triangle in a circle
+        d.ellipse((60, 60, 452, 452), outline=w, width=L)
+        d.polygon([(206, 156), (206, 356), (366, 256)], fill=w)
+    elif kind == 'library':    # three records on a shelf and a leaning one
+        for x in (96, 176, 256):
+            d.rounded_rectangle((x, 96, x + 52, 416), 14, fill=w)
+        d.polygon([(330, 120), (378, 106), (446, 404), (398, 418)], fill=w)
+    elif kind == 'upnext':     # list lines, the first with a play mark
+        d.polygon([(70, 96), (70, 200), (150, 148)], fill=w)
+        for y in (148, 256, 364):
+            d.rounded_rectangle((190 if y == 148 else 80, y - 18, 440, y + 18), 18, fill=w)
+    elif kind == 'radio':      # a mast and its waves
+        d.ellipse((222, 222, 290, 290), fill=w)
+        for r in (110, 190):
+            d.arc((256 - r, 256 - r, 256 + r, 256 + r), 140, 220, fill=w, width=L)
+            d.arc((256 - r, 256 - r, 256 + r, 256 + r), -40, 40, fill=w, width=L)
+        d.line([(256, 290), (256, 450)], fill=w, width=L)
+    elif kind == 'back':       # a chevron
+        d.line([(330, 80), (160, 256), (330, 432)], fill=w, width=48, joint='curve')
+    elif kind == 'shuffle':    # two crossing arrows
+        d.line([(70, 150), (180, 150), (330, 362), (400, 362)], fill=w, width=L, joint='curve')
+        d.line([(70, 362), (180, 362), (330, 150), (400, 150)], fill=w, width=L, joint='curve')
+        for y in (150, 362): d.polygon([(390, y - 54), (390, y + 54), (460, y)], fill=w)
+    return im
+
+# ---- the tab bar (iOS 7: icons over names, the current one in the accent; a page under a tab lights its tab) ----
 def tab_bar():
-    """Now Playing / Up Next / Library: text tabs, the current one in the accent color; entering the bar lands on it."""
-    w = 864 // len(TABS); items = []
-    for i, t in enumerate(TABS):
-        cur = app.current_page == i
-        mark = [rect('RECT_TabMark', color=ACCENT, lp=LP(w - 120, 6, ha='HALIGN_CENTER', va='VALIGN_TOP'))] if cur else []   # (none on the
-        look = [rect('RECT_TabHi', color=CARD, lp=FILL(), binding=focus_binding())] + mark + [                   # others: the bar's line shows)
-                label('TXT_Tab', t, 'WIDGET_SUBHEADER_TEXT', CENTER(), color=WHITE if cur else MUTED, size=30)]
-        items.append(panel('TAB_%d_%d' % (app.current_page, i), look, LP(w, TAB_H), page_link(i, app.current_page)))
-    sf = set_focus(app.current_page) if app.current_page < len(TABS) else None
-    tabs = stack('STACK_Tabs', items, LP(ha='HALIGN_CENTER'), horizontal=True, padding=0,
-                 behaviors=[row_nav(restore=True)] + ([sf[0]] if sf else []), binding=sf[1] if sf else None)
-    return [panel('PAN_TabBar', [rect('RECT_TabBg', color='COLOR_BACKGROUND_XDARK', lp=FILL()),
-                                 rect('RECT_TabTop', color=CARD, lp=LP(h=2)), tabs], LP(h=TAB_H, va='VALIGN_BOTTOM'))]
+    w = W // len(TABS); items = []
+    for i, (page, name, kind) in enumerate(TABS):
+        cur = [page] + ([BROWSE, SOURCES] if page == LIBRARY else [])
+        def look(on): return [image('IMG_Tab', app.picture(glyph(kind), 128, fit=True), LP(pt(28), pt(28), ha='HALIGN_CENTER', m=(0, pt(5), 0, 0)), color=ACCENT if on else TAB_GRAY),
+                              label('TXT_Tab', name, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_CENTER', va='VALIGN_BOTTOM', m=(0, 0, 0, pt(3))), color=ACCENT if on else TAB_GRAY, size=pt(10))]
+        on = panel('PAN_On', look(True), FILL(), binding=bind_alpha(PAGE(), {p: 100 for p in cur}, default=0))
+        items.append(panel('TAB_%d' % i, [rect('RECT_Hilite', color=HILITE, lp=FILL(), binding=focus_binding())] + look(False) + [on], LP(w, TAB_H), page_link(page)))
+    tabs = stack('STACK_Tabs', items, LP(ha='HALIGN_CENTER'), horizontal=True, padding=0, behaviors=[row_nav(restore=True)])
+    return [panel('PAN_TabBar', [rect('RECT_TabBg', color=CELL, lp=FILL()), rect('RECT_TabTop', color=HAIR, lp=LP(h=3)), tabs], LP(h=TAB_H, va='VALIGN_BOTTOM'))]
 
-# The icon: icon.png (our own J on a purple gradient; not Jellyfin's logo - see their branding rules), or FF_ICON
+# ---- the nav bar: the title; Settings on the right of the tabs, Back on the left of the pages under them ----
+def nav_btn(name, text_, beh, left=True, chevron=False):
+    n = app.current_page; size = pt(17)
+    k = [rect('RECT_Hilite', color=HILITE, radius=24, lp=FILL(), binding=focus_binding())]
+    if chevron: k.append(image('IMG_Back', app.picture(glyph('back'), 128, fit=True), LP(pt(12), pt(18), ha='HALIGN_LEFT', va='VALIGN_CENTER', m=(pt(5), 0, 0, 0)), color=ACCENT))
+    k.append(label('TXT_' + name, text_, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT' if chevron else 'HALIGN_CENTER', va='VALIGN_CENTER', m=(pt(21) if chevron else 0, 0, 0, 0)), color=ACCENT, size=size))
+    w = int(text_w(text_, size)) + (pt(27) if chevron else pt(16))
+    btn = panel('BTN_%s_%d' % (name, n), k, LP(w, 80), beh)
+    return stack('STACK_Bar', [btn], LP(ha='HALIGN_LEFT' if left else 'HALIGN_RIGHT', va='VALIGN_CENTER', m=(pt(6), 0, 0, 0) if left else (0, 0, pt(6), 0)), horizontal=True, padding=0, behaviors=[row_nav()])
+def nav_items():
+    n = app.current_page
+    if n == BROWSE:   # the title is what it lists (app.c: TEXT(4))
+        title = label('TXT_Title', ' ', 'WIDGET_HEADER_TEXT', LP(W - 2 * pt(80), ha='HALIGN_CENTER', va='VALIGN_CENTER'), color=INK, size=44, halign='CENTER',
+                      behaviors=[marquee()], binding=bind_text(TEXT(4)))
+    else: title = label('TXT_Title', TITLES.get(n, 'About'), 'WIDGET_HEADER_TEXT', CENTER(), color=INK, size=44)
+    out = [title]
+    if n in (BROWSE, SOURCES, SETTINGS, ui.ABOUT): out.append(nav_btn('Back', 'Library' if n == BROWSE else 'Back', [focusable(), selectable(UP)], chevron=True))
+    else: out.append(nav_btn('Settings', 'Settings', page_link(SETTINGS, n), left=False))
+    return out
 
-SETTINGS = 4                  # the Settings page (top right; not a tab)
-SOURCES = 5                   # the sources (from Settings)
-def header_items():
-    """About at the top left, Settings at the top right; Back on those two pages."""
-    p = app.current_page
-    if p in (ui.ABOUT, SETTINGS, SOURCES): return [app.back_button()]
-    st = panel('BTN_Settings_%d' % p, [rect('RECT_Focus', style='WIDGET_FOCUS_ADORNMENT', radius=24, binding=focus_binding()),
-               label('TXT_Settings', 'Settings', 'WIDGET_SUBHEADER_TEXT', CENTER(), color=app.header_text_color, size=40)],
-               LP(200, 80, va='VALIGN_CENTER'), page_link(SETTINGS, p))
-    # a horizontal stack (Left / Right step through a stack's children; in a panel, and by position, Right from About found nothing)
-    gap = rect('RECT_HeaderGap', color='COLOR_PURE_BLACK', alpha=0, lp=LP(864 - 8 - 180 - 200 - 8, 80))
-    return [stack('STACK_HeaderRow_%d' % p, [app.about_button(), gap, st], LP(h=80, va='VALIGN_CENTER'), horizontal=True, padding=0, behaviors=[row_nav()])]
+def hair(name, lp=None): return rect(name, color=HAIR, lp=lp or LP(h=3))
+def header(t): return label('TXT_Section', t.upper(), 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT', m=(X, pt(20), 0, pt(7))), color=GRAY, size=pt(13))
+def footnote(t, binding=None):
+    return label('TXT_Foot', t, 'WIDGET_SUBHEADER_TEXT', LP(W - 2 * X, ha='HALIGN_LEFT', m=(X, pt(7), 0, 0)), color=GRAY, size=pt(12), wrap=True, binding=binding)
+def cell(name, text_, value=None, chevron=False, behaviors=None, sep=True, extra=(), sub_binding=None):
+    """A grouped-table row: text (a gray second line bound to sub_binding), a gray value on the right, >."""
+    h = pt(58) if sub_binding else pt(46)
+    k = [rect('RECT_Cell', color=CELL, lp=FILL()), rect('RECT_Hilite', color=HILITE, lp=FILL(), binding=focus_binding())]
+    if sub_binding:
+        k += [label('TXT_Cell', text_, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT', m=(X, pt(8), pt(30), 0)), color=INK, size=pt(17)),
+              label('TXT_Sub', ' ', 'WIDGET_SUBHEADER_TEXT', LP(W - X - pt(40), ha='HALIGN_LEFT', va='VALIGN_BOTTOM', m=(X, 0, pt(30), pt(8))), color=GRAY, size=pt(12),
+                    behaviors=[marquee()], binding=sub_binding)]
+    else: k.append(label('TXT_Cell', text_, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT', va='VALIGN_CENTER', m=(X, 0, pt(30), 0)), color=INK, size=pt(17)))
+    if value: k.append(label('TXT_Value', value, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, pt(32) if chevron else X, 0)), color=GRAY, size=pt(17)))
+    if chevron: k.append(label('TXT_Chevron', '›', 'WIDGET_HEADER_TEXT', LP(ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)), color=DIM, size=pt(22)))
+    k += list(extra)
+    if sep: k.append(hair('RECT_Sep', LP(h=3, va='VALIGN_BOTTOM', m=(X, 0, 0, 0))))
+    return panel(name, k, LP(h=h), behaviors or [focusable()])
+def group(name, rows):
+    """A grouped section: hairline, rows (the last built with sep=False), hairline; Up / Down through it."""
+    return stack('GRP_' + name, [hair('RECT_Top')] + rows + [hair('RECT_Bottom')], LP(), padding=0, behaviors=[nav(None)])
+def boxed(name, row):
+    """A widget row (stepper, slider) on a cell's background."""
+    return panel('BOX_' + name, [rect('RECT_Cell', color=CELL, lp=FILL()), row], LP(h=pt(46) + 16))
 
-ICON = os.environ.get('FF_ICON') or os.path.join(os.path.dirname(os.path.abspath(__file__)), 'icon.png')
-app = App(name='FruityFish', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES', icon=ICON, card=True, card_art=ART, card_controls=True,
-          about=ABOUT, header_items=lambda: header_items(), parents={SETTINGS: 0, SOURCES: SETTINGS}, credits=CREDITS, version='0.1', changes='First release', footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
-          requires=[('FruityFish radio', 'github.com/hadobedo/FruityFish')],
-          depends=['fruityfish_radio'],   # the radio payload (repo/fruityfish.json: ../FruityFish)
-          description='Your music (Jellyfin, Plex, local files) on the radio')
+ICON = os.environ.get('FF_ICON') or os.path.join(HERE, 'icon.png')
+app = App(name='FruityMusic', slug='fruitymusic', glyph='NOTIFICATION_HEADPHONES', icon=ICON, card=True, card_art=ART, card_controls=True,
+          title=' ', header_style='WIDGET_HEADER_TEXT', header_color=INK, header_bg=CELL, background=lambda n: BG if n == NOW else BG,
+          header_items=nav_items, footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
+          about=ABOUT, credits=CREDITS, credits_color=GRAY, no_credits=(NOW,),
+          parents={BROWSE: LIBRARY, SETTINGS: UP, SOURCES: UP}, version='0.2',
+          changes='FruityMusic: Plex and local files besides Jellyfin; albums and artists; a new look',
+          requires=[('FruityMusic radio', 'github.com/hadobedo/FruityFish')],
+          depends=['fruitymusic_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityFish)
+          description='Your music on the radio: Jellyfin, Plex, files on the console or a USB drive')
 
-def skip_glyph(back):          # |< or >| from the game's play triangle and a bar
-    tri = image('IMG_Tri', 'audio_play', CENTER(64, 64), color=WHITE, flip=back)
-    bar = rect('RECT_Bar', color=WHITE, radius=4, lp=CENTER(10, 52))
+@app.variant
+def light(on):
+    globals().update(LIGHT if on else DARK); globals()['DARK_ON'] = not on
+    app.header_color = app.header_text_color = INK; app.header_bg = CELL; app.credits_color = GRAY
+
+# ---- Now Playing: the cover, title and artist, the time, the transport, where it plays, shuffle and volume ----
+def round_btn(ev, size, content, bg=None):
+    return panel('BTN_' + ev, [rect('RECT_Hilite', color=HILITE, radius=size // 2, lp=FILL(), binding=focus_binding())] +
+                 ([rect('RECT_Bg', color=bg, radius=size // 2, lp=CENTER(size - 24, size - 24))] if bg else []) + [content],
+                 LP(size, size, va='VALIGN_CENTER'), [focusable(), selectable(event(ev))])
+def skip_glyph(back, color):
+    tri = image('IMG_Tri', 'audio_play', CENTER(64, 64), color=color, flip=back)
+    bar = rect('RECT_Bar', color=color, radius=4, lp=CENTER(10, 52))
     return stack('STACK_Glyph', [bar, tri] if back else [tri, bar], CENTER(), horizontal=True, padding=0)
-def playpause():               # pause bars while playing, play triangle while paused
-    pause = stack('STACK_Pause', [rect('RECT_PauseBar', color='COLOR_PURE_BLACK', radius=5, lp=CENTER(20, 68)) for _ in range(2)],
+def playpause():
+    pause = stack('STACK_Pause', [rect('RECT_PauseBar', color='COLOR_PURE_WHITE', radius=5, lp=CENTER(20, 68)) for _ in range(2)],
                   CENTER(), horizontal=True, padding=20, binding=bind_alpha(STATE, {v: 100 for v in PLAYING}, default=0))
-    # The play triangle is a texture: an image inside a panel that starts hidden never gets its texture (blank button),
-    # so it stays in the tree and fades with Alpha instead.
-    play = image('IMG_Play', 'audio_play', CENTER(84, 84, m=(10, 0, 0, 0)), color='COLOR_PURE_BLACK',
+    play = image('IMG_Play', 'audio_play', CENTER(84, 84, m=(10, 0, 0, 0)), color='COLOR_PURE_WHITE',   # (a texture: fades, never hidden)
                  binding=bind_alpha(STATE, {v: 100 for v in PAUSED}, default=0))
     return panel('PAN_PlayPause', [pause, play], CENTER())
-def looks(name, choices, size=32):
-    """Labels over each other, each shown for its STATE values: [(text, color, values)] (a chip's state)."""
-    return panel('PAN_' + name, [label('TXT_%s%d' % (name, i), t, 'WIDGET_SUBHEADER_TEXT', CENTER(), color=c, size=size,
-                                       binding=bind_alpha(STATE, {v: 100 for v in on}, default=0))
-                                 for i, (t, c, on) in enumerate(choices)], CENTER())
-def shuffle_look():            # "Shuffle", in the accent color while on
-    return looks('Shuffle', [('Shuffle', WHITE, SHUF_OFF), ('Shuffle', ACCENT, SHUF_ON)])
-CAR_TV = [v for v in range(256) if not v & 32]
-CAR_BOTH = [v for v in range(256) if v & 32 and not v & 128]
-CAR_PAD = [v for v in range(256) if v & 32 and v & 128]
 @app.screen
-def screen():
-    """Art (the album cover; the station's icon with pocket radio on a game station), title, artist, progress, the
-    transport, a status line (TEXT(2) on this page: where it plays and through what), the quick switches, volume."""
-    A = 400   # album art size
-    art = panel('PAN_Art', [rect('RECT_ArtBg', color=CARD, radius=24), image('IMG_Art', ART, CENTER(A, A))], LP(A, A, ha='HALIGN_CENTER', m=(0, 16, 0, 0)))
-    title = label('TXT_Title', ' ', 'WIDGET_HEADER_TEXT', LP(600, ha='HALIGN_CENTER', m=(0, 20, 0, 0)), color=WHITE,
+def now_playing():
+    A = 440
+    art = panel('PAN_Art', [rect('RECT_ArtBg', color=CELL, radius=28), image('IMG_Art', ART, CENTER(A, A))], LP(A, A, ha='HALIGN_CENTER', m=(0, 12, 0, 0)))
+    title = label('TXT_Title', ' ', 'WIDGET_HEADER_TEXT', LP(700, ha='HALIGN_CENTER', m=(0, 16, 0, 0)), color=INK, size=46,
                   behaviors=[marquee()], halign='CENTER', binding=bind_text(TEXT(0)))
-    artist = label('TXT_Artist', ' ', 'WIDGET_SUBHEADER_TEXT', LP(600, ha='HALIGN_CENTER'), color=MED,
+    artist = label('TXT_Artist', ' ', 'WIDGET_SUBHEADER_TEXT', LP(700, ha='HALIGN_CENTER'), color=ACCENT, size=38,
                    behaviors=[marquee()], halign='CENTER', binding=bind_text(TEXT(1)))
-    progress = meter('METER_Progress', 600, binding=bind_meter(INT(0), INT(1)))
+    progress = meter('METER_Progress', 700, 8, color=ACCENT, binding=bind_meter(INT(0), INT(1)))
     times = panel('PAN_Times', [
-        label('TXT_Elapsed', ' ', 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT'), color=MUTED, size=40, binding=bind('RawText', INT(0), time=True)),
-        label('TXT_Remaining', ' ', 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_RIGHT'), color=MUTED, size=40, binding=bind('RawText', INT(1), time=True))],
-        LP(600, ha='HALIGN_CENTER'))
-    transport = stack('STACK_Transport', [button('FF_PREV', 'Prev', 160, 160, content=skip_glyph(True)),
-                                          button('FF_PLAYPAUSE', ' ', 200, 200, bg=ACCENT, content=playpause()),
-                                          button('FF_NEXT', 'Next', 160, 160, content=skip_glyph(False))],
-                      LP(ha='HALIGN_CENTER', m=(0, 8, 0, 0)), horizontal=True, padding=48, behaviors=[row_nav()])
-    status = label('TXT_Status', ' ', 'WIDGET_SUBHEADER_TEXT', LP(700, ha='HALIGN_CENTER', m=(0, 4, 0, 0)), color=MUTED, size=30,
+        label('TXT_Elapsed', ' ', 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT'), color=GRAY, size=30, binding=bind('RawText', INT(0), time=True)),
+        label('TXT_Remaining', ' ', 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_RIGHT'), color=GRAY, size=30, binding=bind('RawText', INT(1), time=True))],
+        LP(700, ha='HALIGN_CENTER'))
+    transport = stack('STACK_Transport', [round_btn('FF_PREV', 150, skip_glyph(True, INK)),
+                                          round_btn('FF_PLAYPAUSE', 190, playpause(), bg=ACCENT),
+                                          round_btn('FF_NEXT', 150, skip_glyph(False, INK))],
+                      LP(ha='HALIGN_CENTER', m=(0, 4, 0, 0)), horizontal=True, padding=56, behaviors=[row_nav()])
+    status = label('TXT_Status', ' ', 'WIDGET_SUBHEADER_TEXT', LP(700, ha='HALIGN_CENTER'), color=GRAY, size=28,
                    behaviors=[marquee()], halign='CENTER', binding=bind_text(TEXT(2)))
-    # volume of the radio on foot (TV / controller; in the car the game's radio volume applies): TEXT(4) on this page
-    vol = stepper('Volume', 'FF_VOL', 'Volume', binding=bind_text(TEXT(4)), w=640, h=80, vw=200)
-    shuf = stack('STACK_Shuffle', [button('FF_SHUFFLE', 'Shuffle', 240, 80, content=shuffle_look())], LP(ha='HALIGN_CENTER'),
-                 horizontal=True, behaviors=[row_nav()])
-    # volume: a column of its own with nav(None), as Settings' rows (a bare stepper next to row_nav() rows was skipped
-    # by Down; inside one nav(None) column with them, too)
-    volc = stack('STACK_Vol', [vol], LP(ha='HALIGN_CENTER'), padding=0, behaviors=[nav(None)])
-    return stack('STACK_Player', [art, title, artist, progress, times, status, transport, shuf, volc], LP(), padding=10)
+    # shuffle (the accent while on) and the volume on foot, in a cell each
+    shuf_look = panel('PAN_Shuffle', [image('IMG_Shuf%d' % i, app.picture(glyph('shuffle'), 128, fit=True), LP(pt(18), pt(18), ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)),
+                                            color=c, binding=bind_alpha(STATE, {v: 100 for v in on}, default=0)) for i, (c, on) in enumerate([(DIM, SHUF_OFF), (ACCENT, SHUF_ON)])], FILL())
+    shuf = cell('CELL_Shuffle', 'Shuffle', behaviors=[focusable(), selectable(event('FF_SHUFFLE'))], extra=[shuf_look])
+    vol = boxed('Vol', stepper('Volume', 'FF_VOL', 'Volume on foot', binding=bind_text(TEXT(4)), w=W - 2 * X, h=pt(46), vw=200))
+    rows = group('NowRows', [shuf, vol])
+    return stack('STACK_Now', [art, title, artist, progress, times, transport, status, rows], LP(), padding=6)
 
-def switch_row(name, text, ev, on):
-    """A row with an on/off switch (shown for the STATE values in on). Cross or Left / Right flip it (ev)."""
-    sw = switch('Sw', lambda: bind_alpha(STATE, {v: 100 for v in on}, default=0))
-    look = [rect('RECT_RowHi', color=CARD, radius=16, lp=FILL(), binding=focus_binding()),
-            label('TXT_' + name, text, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT', va='VALIGN_CENTER', m=(24, 0, 0, 0)), color=WHITE, size=34),
-            sw]
-    return panel('BTN_' + name, look, LP(640, 80, ha='HALIGN_CENTER'), [focusable(), selectable(event(ev)), adjustable(ev)])
+# ---- lists (Browse, Up Next, Radio, Sources): ROWS focusable rows over three text columns ----
+def list_rows(add, n=ROWS):
+    """ROWS rows: Cross posts FF_ROW<i> (play / open / tune / turn on); with add, each has a + on the right (FF_ADD<i>:
+    queue it). Under the rows the range line (in TEXT(2)), then < Page > for more."""
+    p = app.current_page; rows = []; rw = W - (ROW_H + 8 if add else 0)
+    for i in range(n):
+        k = [rect('RECT_RowHi', color=HILITE, lp=FILL(), binding=focus_binding()), hair('RECT_Sep', LP(h=3, va='VALIGN_BOTTOM', m=(X, 0, 0, 0)))]
+        rowb = panel('BTN_Row_%d_%d' % (p, i), k, LP(rw, ROW_H), [focusable(), selectable(event('FF_ROW%d' % i))])
+        if add:
+            plus = panel('BTN_Add_%d_%d' % (p, i), [rect('RECT_AddHi', color=HILITE, radius=ROW_H // 2, lp=CENTER(88, 88), binding=focus_binding()),
+                                                   label('TXT_Add', '+', 'WIDGET_HEADER_TEXT', CENTER(), color=ACCENT, size=56)],
+                         LP(ROW_H, ROW_H), [focusable(), selectable(event('FF_ADD%d' % i))])
+            rows.append(stack('STACK_Row%d' % i, [rowb, plus], LP(W, ROW_H), horizontal=True, padding=8, behaviors=[row_nav()]))
+        else: rows.append(rowb)
+    col = stack('STACK_Rows', rows, LP(W, ROW_H * n, va='VALIGN_TOP'), padding=0, behaviors=[nav(None)])
+    def text(name, color, t, ha='LEFT', w=None, top=12, size=LIST_PT):
+        return label(name, ' ', 'WIDGET_SUBHEADER_TEXT', LP(w or rw - 2 * X, ha='HALIGN_LEFT', va='VALIGN_TOP', m=(X, top, 0, 0)),
+                     color=color, size=size, halign=ha, binding=bind_text(TEXT(t)))
+    lst = panel('PAN_List', [rect('RECT_ListBg', color=CELL, lp=LP(W, ROW_H * n)), col, text('TXT_Rows', INK, 2), text('TXT_Rows2', GRAY, 3),
+                             text('TXT_Right', GRAY, 5, ha='RIGHT')], LP(W, ROW_H * n + (2 * LINE + 24 if n == ROWS else 0)))
+    pg = stack('STACK_Paging', [stepper('Page', 'FF_PAGE', text='More', w=360, h=88, minus='‹', plus='›')], LP(ha='HALIGN_CENTER'),
+               horizontal=True, padding=0, behaviors=[row_nav()])
+    return [hair('RECT_ListTop'), lst, pg]
 
-def car_row():
-    """In a vehicle: TV, TV + Controller or Controller, a < > stepper like On foot; the value is three labels over each
-    other shown by STATE bits 5 and 7 (no text slot left), drawn inside the stepper (extra=) so it stays the column's
-    own focusable row (a panel around it was skipped by Up / Down)."""
-    choices = [('Tv', 'TV', [v for v in range(256) if not v & 32]),
-               ('Both', 'TV + Controller', [v for v in range(256) if v & 32 and not v & 128]),
-               ('Pad', 'Controller', [v for v in range(256) if v & 32 and v & 128])]
-    labels = [label('TXT_CarOut%s' % name, t, 'WIDGET_SUBHEADER_TEXT', LP(300, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, 76, 0)),
-                    color=WHITE, size=34, halign='CENTER', binding=bind_alpha(STATE, {v: 100 for v in on}, default=0))
-              for name, t, on in choices]   # in the value box of stepper(): vw 300, right margin 20 + 56
-    return stepper('CarOut', 'FF_PADCAR', 'In a vehicle', text=' ', vw=300, minus='\u2039', plus='\u203a', extra=labels)
+@app.page(BROWSE)
+def browse():
+    return stack('STACK_Browse', list_rows(True), LP(m=(0, 8, 0, 0)), padding=0)
 
-def speaker_settings():
-    """The radio away from the car stereo (the speaker service in the radio payload): on foot through the TV and / or
-    the controller speaker; a copy on the controller in the car; the controller's Bluetooth lag."""
-    rows = [stepper('FootOut', 'FF_FOOTOUT', 'On foot', binding=bind_text(TEXT(5)), vw=300, minus='\u2039', plus='\u203a'),
-            # Off / TV / Controller / TV + Controller (one row: the app has 32 events)
-            car_row(),   # TV / TV + Controller / Controller (the TV silent)
-            # the controller waits 0..500 ms for the TV (a TV on Bluetooth speakers is late): - / + and a bar (INT(0) of
-            # INT(1) while this page is on screen; they are the track time elsewhere); app.c speeds up a held direction
-            slider('Delay', 'FF_SYNC', 'Controller delay', INT(0), INT(1), binding=bind_text(TEXT(4)),
-                   hint='Tap for 1 ms \u00b7 hold to go faster')]   # volume: VI-Patch's Radio Volume row (the radio reads it)
-    return stack('STACK_Speaker', rows, LP(ha='HALIGN_CENTER', m=(0, 8, 0, 0)), padding=8, behaviors=[nav(None)])
-
-def settings():
-    """The switches: Triangle on the phone's home screen opens FruityFish (its prompt says so); the home screen widget
-    (the card) shown. They sit in a navigable column of their own: a bare focusable between the player's navigable
-    rows was skipped (Down from Shuffle went straight to the tabs)."""
-    rows = [switch_row('Triangle', 'Triangle opens FruityFish', 'FF_TRIANGLE', TRI_ON),
-            switch_row('Widget', 'Home screen widget', 'FF_WIDGET', WIDGET_ON)]
-    return stack('STACK_Settings', rows, LP(ha='HALIGN_CENTER', m=(0, 8, 0, 0)), padding=8, behaviors=[nav(None)])
-
-def track_list(library, paging=True):
-    """ROWS focusable two-line rows over one multi-line label (TEXT(2)). Cross on a row posts FF_ROW<i> (play it); in
-    the Library, Right goes to its + (FF_ADD<i>: add it to the queue). Under the list: the range line, then paging."""
-    p = app.current_page; rows = []; rw = W - (ROW_H + 16 if library else 0)
-    for i in range(ROWS):
-        hi = rect('RECT_RowHi', color=CARD, radius=16, lp=FILL(), binding=focus_binding())
-        rowb = panel('BTN_Row_%d_%d' % (p, i), [hi], LP(rw, ROW_H), [focusable(), selectable(event('FF_ROW%d' % i))])
-        if library:
-            add = panel('BTN_Add_%d_%d' % (p, i), [rect('RECT_AddBg', color=CARD, radius=ROW_H // 2, lp=CENTER(72, 72)),
-                                                  rect('RECT_AddHi', color=ACCENT, radius=ROW_H // 2, lp=CENTER(72, 72), binding=focus_binding()),
-                                                  label('TXT_Add', '+', 'WIDGET_HEADER_TEXT', CENTER(), color=WHITE, size=48)],
-                        LP(ROW_H, ROW_H), [focusable(), selectable(event('FF_ADD%d' % i))])
-            rows.append(stack('STACK_Row%d' % i, [rowb, add], LP(W, ROW_H), horizontal=True, padding=16, behaviors=[row_nav()]))
-        else:
-            rows.append(rowb)
-    focus_col = stack('STACK_Rows', rows, LP(W, ROW_H * ROWS, va='VALIGN_TOP'), padding=0, behaviors=[nav(None)])
-    def text(name, color, t): return label(name, ' ', 'WIDGET_SUBHEADER_TEXT', LP(rw - 56, ha='HALIGN_LEFT', va='VALIGN_TOP', m=(28, 0, 0, 0)),
-                                           color=color, size=LIST_PT, halign='LEFT', binding=bind_text(TEXT(t)))
-    lst = panel('PAN_List', [focus_col, text('TXT_List', WHITE, 2), text('TXT_ListArtists', MUTED, 3)], LP(W, ROW_H * ROWS + 2 * LINE, ha='HALIGN_CENTER'))
-    # one row for paging: < Page >, a tap = a page, held = 100 tracks at a time (app.c, phone_repeat)
-    if not paging: return lst
-    pg = [stepper('Page', 'FF_PAGE', text='Page', w=320, h=88, minus='\u2039', plus='\u203a')]
-    paging = stack('STACK_Paging', pg, LP(ha='HALIGN_CENTER'), horizontal=True, padding=16, behaviors=[row_nav()])
-    return stack('STACK_ListPage', [lst, paging], LP(), padding=8)
-
-def now_row():
-    """Up Next's top: the playing track as a row (cover, title, artist), like the rows under it but larger."""
-    A = 128
-    art = panel('PAN_NowArt', [rect('RECT_NowArtBg', color=CARD, radius=12), image('IMG_NowArt', ART, CENTER(A, A))], LP(A, A, va='VALIGN_CENTER'))
-    txt = stack('STACK_NowText', [
-        label('TXT_NowTitle', ' ', 'WIDGET_HEADER_TEXT', LP(W - A - 24), color=WHITE, size=44, behaviors=[marquee()], binding=bind_text(TEXT(0))),
-        label('TXT_NowArtist', ' ', 'WIDGET_SUBHEADER_TEXT', LP(W - A - 24), color=MED, size=36, behaviors=[marquee()], binding=bind_text(TEXT(1)))],
-        LP(W - A - 24, va='VALIGN_CENTER'), padding=0)
-    return stack('STACK_NowRow', [art, txt], LP(W, A, ha='HALIGN_CENTER', m=(0, 16, 0, 0)), horizontal=True, padding=24)
-
-def heading(text_):
-    return panel('PAN_Heading', [label('TXT_Heading', text_, 'WIDGET_HEADER_TEXT', LP(ha='HALIGN_LEFT', m=(28, 0, 0, 0)), color=WHITE, size=40)],
-                 LP(W, ha='HALIGN_CENTER', m=(0, 20, 0, 4)))   # left, in line with the rows' text
-
-def info(name, lines):
-    """Plain text lines under a heading."""
-    return [heading(name)] + [label('TXT_Info', t, 'WIDGET_SUBHEADER_TEXT', LP(W - 56, ha='HALIGN_CENTER'), color=MED, size=32) for t in lines]
-
-@app.page(SETTINGS)
-def settings_page():
-    return stack('STACK_SettingsPage', [heading('Where the music plays'), speaker_settings(), heading('App'), settings()]
-                 + [heading('Music'), sources_row()], LP(m=(0, 16, 0, 0)), padding=8)
-
-def sources_row():
-    """Settings' way to the Sources page: a row with what each source has (TEXT(2) on this page: app.c from "src"), >."""
-    look = [rect('RECT_RowHi', color=CARD, radius=16, lp=FILL(), binding=focus_binding()),
-            label('TXT_Sources', 'Music sources', 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT', m=(24, 14, 0, 0)), color=WHITE, size=34),
-            label('TXT_SourcesSub', ' ', 'WIDGET_SUBHEADER_TEXT', LP(560, ha='HALIGN_LEFT', va='VALIGN_BOTTOM', m=(24, 0, 0, 14)), color=MED, size=28,
-                  behaviors=[marquee()], binding=bind_text(TEXT(2))),
-            label('TXT_SourcesGo', '\u203a', 'WIDGET_HEADER_TEXT', LP(ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, 28, 0)), color=MED, size=48)]
-    row = panel('BTN_Sources', look, LP(640, 120, ha='HALIGN_CENTER'), page_link(SOURCES, SETTINGS))
-    return stack('STACK_SourcesRow', [row], LP(ha='HALIGN_CENTER'), padding=0, behaviors=[nav(None)])
-
-@app.page(SOURCES)
-def sources_page():
-    """The sources (the radio's "src"): a row each, its name and in grey On / Off and its status; Cross turns it on or
-    off (the radio loads the library again). Sign in opens the radio's sources page in the PS5 browser (Jellyfin's
-    sign-in, Plex's plex.tv/link code). (New files: the Library's Refresh. 32 events at most: Refresh's event.)"""
-    btns = stack('STACK_SourceBtns', [button('FF_REFRESH', 'Sign in & manage', 420, 80, size=34)],
-                 LP(ha='HALIGN_CENTER'), horizontal=True, padding=24, behaviors=[row_nav()])
-    return stack('STACK_SourcesPage', [heading('Music sources'), track_list(False, paging=False), btns]
-                 + info('', ['Sign in opens the PS5 browser.', 'PS button to come back.']), LP(m=(0, 8, 0, 0)), padding=8)
-
-@app.page(1)
+@app.page(UPNEXT)
 def up_next():
-    return stack('STACK_UpNext', [now_row(), heading('Next up'), track_list(False)], LP(), padding=8)
+    return stack('STACK_UpNext', list_rows(False), LP(m=(0, 8, 0, 0)), padding=0)
 
-@app.page(2)
-def library():
-    """The view (Songs / Albums / Artists: TEXT(4) on this page) on a < > row over the list; inside an artist or an
-    album the list's first row goes back. Refresh: the radio loads its sources again."""
-    view = stack('STACK_View', [stepper('View', 'FF_MODE', 'Show', binding=bind_text(TEXT(4)), w=640, h=80, vw=300, minus='\u2039', plus='\u203a')],
-                 LP(ha='HALIGN_CENTER'), padding=0, behaviors=[nav(None)])
-    refresh = stack('STACK_Refresh', [button('FF_REFRESH', 'Refresh library', 340, 80, size=34)], LP(ha='HALIGN_CENTER'),
-                    horizontal=True, behaviors=[row_nav()])
-    return stack('STACK_Library', [view, track_list(True), refresh], LP(m=(0, 8, 0, 0)), padding=8)
-
-@app.page(3)
+@app.page(RADIO)
 def radio_page():
-    """The game's radio stations (the wheel's, in its order). Cross tunes the vehicle's radio (app.c: "tune <i>").
-    The same rows as the lists: station names in TEXT(2), "Playing" / the result in TEXT(3)."""
-    return stack('STACK_Radio', [heading('Game radio'), track_list(False)], LP(), padding=8)
+    """The game's radio stations (the wheel's order): Cross tunes the vehicle's radio (on foot: the on-foot radio)."""
+    return stack('STACK_Radio', list_rows(False), LP(m=(0, 8, 0, 0)), padding=0)
+
+# ---- Library: what to browse (the cells tell app.c by their focus: FF_ROW0..2 on this page), the sources ----
+def on_focus(ev): return ITEM('uiFocusedScriptEventBehavior', V('Name', 'focus'), V('EventChannel', 'CELLPHONE'), V('HashParameter', event(ev)))
+@app.page(LIBRARY)
+def library():
+    def cat(i, name, last=False):
+        return cell('CELL_%s' % name, name, chevron=True, sep=not last, behaviors=[focusable(), on_focus('FF_ROW%d' % i), selectable(goto(BROWSE))])
+    browse_g = group('Browse', [cat(0, 'Artists'), cat(1, 'Albums'), cat(2, 'Songs', True)])
+    src = group('Src', [cell('CELL_Sources', 'Music sources', chevron=True, behaviors=[focusable(), selectable(goto(SOURCES))], sub_binding=bind_text(TEXT(2))),
+                        cell('CELL_Refresh', 'Refresh library', sep=False, behaviors=[focusable(), selectable(event('FF_REFRESH'))])])
+    return stack('STACK_Library', [header('Browse'), browse_g, header('Where the music comes from'), src,
+                                   footnote('Refresh loads every source again: new albums on a server, new files on the console or a USB drive.')], LP(), padding=0)
+
+# ---- Settings: where it plays, the app's switches, about ----
+def switch_cell(name, text_, ev, on, sep=True, static=None):
+    """A cell with an on / off switch: on = the STATE values it's on for (static: always on / off in this build)."""
+    sw = switch('Sw', (lambda: bind_alpha(STATE, {v: 100 for v in on}, default=0)) if static is None else (lambda: bind_alpha(STATE, {}, default=100 if static else 0)),
+                on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
+    return cell('CELL_' + name, text_, sep=sep, behaviors=[focusable(), selectable(event(ev)), adjustable(ev)], extra=[sw])
+def car_row():
+    """In a vehicle: TV, TV + Controller, Controller (three labels shown by STATE bits 5 and 7, inside the stepper)."""
+    choices = [('Tv', 'TV', [v for v in V8 if not v & 32]), ('Both', 'TV + Controller', [v for v in V8 if v & 32 and not v & 128]),
+               ('Pad', 'Controller', [v for v in V8 if v & 32 and v & 128])]
+    labels = [label('TXT_CarOut%s' % n, t, 'WIDGET_SUBHEADER_TEXT', LP(300, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, 76, 0)),
+                    color=INK, size=34, halign='CENTER', binding=bind_alpha(STATE, {v: 100 for v in on}, default=0)) for n, t, on in choices]
+    return stepper('CarOut', 'FF_PADCAR', 'In a vehicle', text=' ', vw=300, w=W - 2 * X, minus='‹', plus='›', extra=labels)
+@app.page(SETTINGS)
+def settings():
+    plays = [boxed('Foot', stepper('FootOut', 'FF_FOOTOUT', 'On foot', binding=bind_text(TEXT(5)), vw=300, w=W - 2 * X, minus='‹', plus='›')),
+             hair('RECT_Sep'), boxed('Car', car_row()), hair('RECT_Sep'),
+             panel('BOX_Delay', [rect('RECT_Cell', color=CELL, lp=FILL()),
+                                 slider('Delay', 'FF_SYNC', 'Controller delay', INT(0), INT(1), binding=bind_text(TEXT(4)), hint='Tap for 1 ms · hold to go faster')], LP(h=pt(70)))]
+    app_rows = [switch_cell('Triangle', 'Triangle opens FruityMusic', 'FF_TRIANGLE', TRI_ON),
+                switch_cell('Widget', 'Home screen widget', 'FF_WIDGET', WIDGET_ON),
+                switch_cell('Dark', 'Dark mode', 'FF_DARK', None, sep=False, static=DARK_ON)]
+    about = [cell('CELL_Sources', 'Music sources', chevron=True, behaviors=[focusable(), selectable(goto(SOURCES))], sub_binding=bind_text(TEXT(2))),
+             cell('CELL_About', 'About FruityMusic', value='v' + app.version, chevron=True, sep=False, behaviors=[focusable(), selectable(goto(ui.ABOUT))])]
+    return stack('STACK_Settings', [header('Where the music plays'), group('Plays', plays), header('App'), group('App', app_rows),
+                                    header('FruityMusic'), group('About', about)], LP(), padding=0)
+
+# ---- Sources: a row each (Cross: on / off), then sign-in in the PS5 browser ----
+@app.page(SOURCES)
+def sources():
+    sign = group('Sign', [cell('CELL_Sign', 'Sign in & manage', chevron=True, sep=False, behaviors=[focusable(), selectable(event('FF_REFRESH'))])])
+    return stack('STACK_Sources', [header('Cross turns a source on or off')] + list_rows(False, 3)[:2] + [header(' '), sign,
+                                   footnote('Sign in opens the PS5 browser: a Jellyfin server, a Plex account (plex.tv/link) or a Plex '
+                                            'server\'s address. Local files: MP3, FLAC, WAV or Ogg in /data/fruitymusic/music or a music '
+                                            'folder on a USB drive. PS button to come back.')], LP(), padding=0)
 
 if __name__ == '__main__':
     app.main()
