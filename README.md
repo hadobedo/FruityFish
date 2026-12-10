@@ -45,5 +45,5 @@ make -C phone     # the phone app
 - Based on [mastersword64](https://github.com/mastersword64)'s GTA6-FM radio research
 - Made by [Nick's Works](https://x.com/Nicks_Works) (me!)
 
-Not affiliated with Jellyfin or Rockstar Games. GPL-3.0; `src/third_party/stb_image.h` is public domain / MIT
-(Sean Barrett).
+Not affiliated with Jellyfin or Rockstar Games. GPL-3.0. `src/third_party/` (see its README) is public domain / MIT:
+stb_image and stb_vorbis (Sean Barrett), dr_mp3, dr_flac and dr_wav (David Reid).
