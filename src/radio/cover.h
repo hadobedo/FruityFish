@@ -2,5 +2,6 @@
 // Copyright (C) 2026 hadobedo. GPL-3.0-or-later (see LICENSE).
 #pragma once
 int  cover_start(void (*log)(const char *fmt, ...));
-void cover_track(const char *item_id, const char *album_id);   // new track: its picture, else the album's
+struct source;
+void cover_track(const struct source *src, const char *item_id, const char *album_id);   // new track: its picture, else the album's
 void cover_stop(void);                                           // stop the thread, the game's own icon back

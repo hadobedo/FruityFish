@@ -18,6 +18,7 @@ OUT     := $(NAME).elf
 SRCS    := src/main.c \
            src/net/net.c \
            src/jellyfin/jf.c src/jellyfin/json.c src/jellyfin/jf_pcm.c \
+           src/sources/sources.c src/sources/jellyfin.c src/sources/plex.c src/sources/local.c \
            src/radio/passthru.c src/radio/game.c src/radio/cover.c src/radio/kwrap.c \
            src/spk/spk.c src/spk/inject.c src/spk/blob.S
 # the speaker service: its own payload ELF, run inside SceShellUI (src/spk/service.c), linked in by blob.S

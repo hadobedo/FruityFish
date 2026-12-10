@@ -123,6 +123,8 @@ int json_items(const char *json, int bare, int (*cb)(const jf_item *, void *), v
             else if (*v == '"' && !strcmp(k, "AlbumId")) p = json_str(v, it.album_id, sizeof it.album_id);
             else if (*v == '"' && !strcmp(k, "Name")) p = json_str(v, it.name, sizeof it.name);
             else if (*v == '"' && !strcmp(k, "AlbumArtist")) p = json_str(v, it.artist, sizeof it.artist);
+            else if (*v == '"' && !strcmp(k, "Album")) p = json_str(v, it.album, sizeof it.album);
+            else if (*v >= '0' && *v <= '9' && !strcmp(k, "IndexNumber")) { it.track_no = atoi(v); p = skip(v); }
             else if (*v >= '0' && *v <= '9' && !strcmp(k, "RunTimeTicks")) { it.secs = (int)(strtoll(v, NULL, 10) / 10000000); p = skip(v); }
             else if (*v == '[' && !strcmp(k, "Artists")) {
                 const char *a = ws(v + 1);

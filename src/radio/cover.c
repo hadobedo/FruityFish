@@ -1,5 +1,5 @@
-// cover.c - album art on the radio wheel: for each track, fetch its picture (else its album's) from the Jellyfin
-// server, make it 256x256, encode it as BC7 and put it in The Vault's icon texture (game_icon_set). Runs in its own
+// cover.c - album art on the radio wheel: for each track, get its picture (else its album's) from its source
+// (sources/: a server, or a file next to the music), make it 256x256, encode it as BC7 and put it in The Vault's icon texture (game_icon_set). Runs in its own
 // thread so the audio never waits. (From GTA6-FM-jellyfin's cover.c, same author.)
 // Copyright (C) 2026 hadobedo. GPL-3.0-or-later (see LICENSE).
 #include <pthread.h>
@@ -13,8 +13,7 @@
 #include "cover.h"
 #include "game.h"
 #include "passthru.h"
-#include "../jellyfin/jf.h"
-#include "../net/net.h"
+#include "../sources/source.h"
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_ONLY_JPEG
@@ -28,7 +27,9 @@
 
 static void (*g_log)(const char *fmt, ...);
 static pthread_mutex_t g_mx = PTHREAD_MUTEX_INITIALIZER;
-static char g_want[40], g_want_album[40];   // the track whose cover is wanted, and its album
+#define KEYN 512
+static const source *g_want_src;
+static char g_want[KEYN], g_want_album[KEYN];   // the track whose cover is wanted, and its album
 static int g_seq, g_done_seq;
 static atomic_int g_quit, g_running;
 static pthread_t g_th;
@@ -126,20 +127,11 @@ static void bc7_encode(const uint8_t *rgba, uint8_t *out) {   // N x N RGBA -> (
 }
 
 // ---- fetch + decode ----
-static uint8_t *get_image(const char *id, size_t *len) {
-    char u[1024];
-    uint8_t *b = NULL;
-    jf_image_url(id, N, u, sizeof u);
-    if (net_get(u, jf_headers(), &b, len, 4 << 20, NULL) == 0 && *len > 0) return b;
-    free(b);
-    return NULL;
-}
-// cover of the track, else of its album -> N x N RGBA (centre square, bilinear)
-static int fetch(const char *id, const char *album, uint8_t *rgba) {
+// cover of the track, else of its album (the source decides) -> N x N RGBA (centre square, bilinear)
+static int fetch(const source *src, const char *id, const char *album, uint8_t *rgba) {
     size_t len = 0;
-    uint8_t *img = get_image(id, &len);
-    if (!img && album[0]) img = get_image(album, &len);
-    if (!img) return -2;
+    uint8_t *img = src && src->cover ? src->cover(id, album, &len) : NULL;
+    if (!img || !len) { free(img); return -2; }
     int w = 0, h = 0, n = 0;
     uint8_t *px = stbi_load_from_memory(img, (int)len, &w, &h, &n, 4);
     free(img);
@@ -168,13 +160,13 @@ static void *thread(void *arg) {
     static uint8_t rgba[N * N * 4], bc7[N * N];
     int tick = 0;
     while (!atomic_load(&g_quit)) {
-        char id[40], album[40]; int seq;
+        static char id[KEYN], album[KEYN]; const source *src; int seq;
         pthread_mutex_lock(&g_mx);
-        seq = g_seq; memcpy(id, g_want, sizeof id); memcpy(album, g_want_album, sizeof album);
+        seq = g_seq; src = g_want_src; memcpy(id, g_want, sizeof id); memcpy(album, g_want_album, sizeof album);
         pthread_mutex_unlock(&g_mx);
         if (seq != g_done_seq && id[0]) {
             g_done_seq = seq;
-            int r = fetch(id, album, rgba);
+            int r = fetch(src, id, album, rgba);
             if (seq != g_seq) continue;                     // already skipped to another track
             if (r == 0) { bc7_encode(rgba, bc7); game_icon_set(bc7); if (g_log) g_log("cover: album art on the wheel icon"); }
             else { game_icon_set(NULL); if (g_log) g_log("cover: none for this track (%d): the game's icon", r); }
@@ -192,8 +184,9 @@ int cover_start(void (*log)(const char *fmt, ...)) {
     atomic_store(&g_running, 1);
     return 0;
 }
-void cover_track(const char *item_id, const char *album_id) {
+void cover_track(const source *src, const char *item_id, const char *album_id) {
     pthread_mutex_lock(&g_mx);
+    g_want_src = src;
     snprintf(g_want, sizeof g_want, "%s", item_id);
     snprintf(g_want_album, sizeof g_want_album, "%s", album_id ? album_id : "");
     g_seq++;

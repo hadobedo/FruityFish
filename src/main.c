@@ -1,9 +1,9 @@
-// main.c - FruityFish: plays your Jellyfin music on GTA VI's car radio (PS5 payload).
+// main.c - plays your music (Jellyfin, Plex, local files) on GTA VI's radio (PS5 payload).
 // Copyright (C) 2026 hadobedo. GPL-3.0-or-later (see LICENSE).
 //
-// The player: the track list from the Jellyfin server, the play order and queue, the control protocol (UDP 9112 and
-// cmd.txt, see PROTOCOL.md) and the feed into the game's radio (radio/passthru.c). The server transcodes every
-// track to 48 kHz stereo PCM, so nothing is decoded here.
+// The player: the track list from the enabled sources (sources/), the play order and queue, the control protocol
+// (UDP 9112 and cmd.txt, see PROTOCOL.md) and the feed into the game's radio (radio/passthru.c). Every source hands
+// over 48 kHz stereo PCM.
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -21,7 +21,7 @@
 
 #include "config.h"
 #include "jellyfin/jf.h"
-#include "jellyfin/jf_pcm.h"
+#include "sources/source.h"
 #include "radio/cover.h"
 #include "radio/game.h"
 #include "radio/passthru.h"
@@ -65,6 +65,7 @@ static void notify(const char *fmt, ...) {
 
 // ---------------- settings (radio.txt) ----------------
 static int g_shuffle = 1, g_volume = 35, g_mode_car = 1, g_track_notify, g_station_mode = 1, g_attach_after = 60;
+static char g_srcs[64] = "jellyfin,plex,local";   // radio.txt sources=: the enabled sources, in library order
 static int g_pocket;   // the phone shows the game station the car plays (pocket radio)
 static int g_foot = 1, g_foot_out = SPK_TV, g_pad_car, g_foot_vol = 60, g_sync_ms, g_car_lead = -30, g_our_lead = 0;   // the speaker service (spk/)
 // car_lead_ms / our_lead_ms: measured by ear in the car (controller vs the car radio): all stations / ours on top
@@ -84,7 +85,9 @@ static void load_settings(void) {
     FILE *f = fopen(CFG_RADIO, "r");
     if (!f) {
         if ((f = fopen(CFG_RADIO, "w"))) {
-            fputs("# " APP_NAME " settings. The server is set in jellyfin.txt.\n"
+            fputs("# " APP_NAME " settings. Servers: jellyfin.txt, plex.txt; local files: music/ here or on a USB drive.\n"
+                  "# sources: where the music comes from (any of jellyfin, plex, local), in library order\n"
+                  "sources=jellyfin,plex,local\n"
                   "shuffle=1\n"
                   "# track_notify=1: a notification for every song\n"
                   "track_notify=0\n"
@@ -105,6 +108,7 @@ static void load_settings(void) {
         else if (!strncmp(l, "mode=", 5)) g_mode_car = strncmp(l + 5, "always", 6) != 0;
         else if (!strncmp(l, "track_notify=", 13)) g_track_notify = atoi(l + 13) != 0;
         else if (!strncmp(l, "attach_after=", 13)) g_attach_after = atoi(l + 13);
+        else if (!strncmp(l, "sources=", 8)) { snprintf(g_srcs, sizeof g_srcs, "%s", l + 8); g_srcs[strcspn(g_srcs, " \r\n")] = 0; }
         else if (!strncmp(l, "skip=", 5)) { snprintf(g_skip, sizeof g_skip, "%.7s", l + 5); g_skip[strcspn(g_skip, "\r\n")] = 0; }
         else if (!strncmp(l, "station=", 8)) g_station_mode = strncmp(l + 8, "tuned", 5) != 0;
         else if (!strncmp(l, "foot=", 5)) g_foot = atoi(l + 5) != 0;
@@ -136,36 +140,81 @@ static void save_shuffle(void) { save_setting("shuffle", g_shuffle ? "1" : "0");
 static void apply_spk(void) { spk_set(g_foot, g_foot_out, g_pad_car, spk_volume(), g_sync_ms); spk_carlead(g_car_lead); spk_ourlead(g_our_lead); }
 
 // ---------------- the library ----------------
-struct track { char id[40], album[40]; char *label; int secs; };   // label: "Artist - Title"
+// A track: its source and the source's key, plus what the lists and the wheel show. One allocation per track (strs).
+struct track { const source *src; char *key, *album_key, *title, *artist, *album, *label; int no, secs; };   // label: "Artist - Title"
 static struct track *g_t;
 static int g_nt;
-static int g_jf_ok;                 // the server answered
+static int g_lib_ok;                // a source answered
+static int g_src_n[8];              // tracks per source (g_sources order), -1 = not loaded / failed
 
-struct load_ctx { struct track *t; int n, max; };
-static int add_cb(const jf_item *it, void *ud) {
-    struct load_ctx *c = ud;
-    if (c->n >= c->max) return 1;
-    char label[330];
-    if (it->artist[0]) snprintf(label, sizeof label, "%s - %s", it->artist, it->name);
-    else snprintf(label, sizeof label, "%s", it->name[0] ? it->name : it->id);
-    for (char *q = label; *q; q++) if (*q == '\n' || *q == '\r' || *q == '\t') *q = ' ';
-    struct track *t = &c->t[c->n];
-    snprintf(t->id, sizeof t->id, "%s", it->id);
-    snprintf(t->album, sizeof t->album, "%s", it->album_id);
-    t->label = strdup(label);
-    t->secs = it->secs;
-    if (t->label) c->n++;
+static int src_enabled(const source *s) {
+    size_t n = strlen(s->id);
+    for (const char *p = g_srcs; *p; ) {
+        const char *e = strchr(p, ','); size_t l = e ? (size_t)(e - p) : strlen(p);
+        if (l == n && !strncmp(p, s->id, n)) return 1;
+        if (!e) break;
+        p = e + 1;
+    }
     return 0;
 }
-// the track list from the server into out; returns the count, or -1 (not configured / failed)
-static int load_library(struct track *out, const char *login) {
-    struct load_ctx c = { out, 0, MAXT };
-    if (jf_load_library(CFG_JELLYFIN, L, login, add_cb, &c, MAXT) < 0) {
-        for (int i = 0; i < c.n; i++) free(out[i].label);
-        return -1;
+static void track_free(struct track *t) { free(t->key); memset(t, 0, sizeof *t); }
+static char *clean_dup(char *d, const char *s) {   // copy without tabs / newlines (the lists are tab and line separated)
+    for (; *s; s++) *d++ = *s == '\n' || *s == '\r' || *s == '\t' ? ' ' : *s;
+    *d++ = 0;
+    return d;
+}
+struct load_ctx { struct track *t; int n, max; const source *src; };
+static int add_cb(const src_item *it, void *ud) {
+    struct load_ctx *c = ud;
+    if (c->n >= c->max) return 1;
+    const char *ti = it->title && it->title[0] ? it->title : it->key, *ar = it->artist ? it->artist : "", *al = it->album ? it->album : "";
+    const char *ak = it->album_key ? it->album_key : "";
+    size_t lab = strlen(ar) + 3 + strlen(ti) + 1;
+    char *b = malloc(strlen(it->key) + strlen(ak) + strlen(ti) + strlen(ar) + strlen(al) + 5 + lab);
+    if (!b) return 1;
+    struct track *t = &c->t[c->n];
+    t->src = c->src; t->no = it->track_no; t->secs = it->secs;
+    char *p = b;
+    t->key = p;       p = clean_dup(p, it->key);
+    t->album_key = p; p = clean_dup(p, ak);
+    t->title = p;     p = clean_dup(p, ti);
+    t->artist = p;    p = clean_dup(p, ar);
+    t->album = p;     p = clean_dup(p, al);
+    t->label = p;
+    if (ar[0]) snprintf(p, lab, "%s - %s", t->artist, t->title); else snprintf(p, lab, "%s", t->title);
+    c->n++;
+    return 0;
+}
+// The tracks of every enabled source into out; returns the count, or -1 when none answered. login goes to login_src
+// (its sign-in fields), the others load with their saved settings.
+static int load_library(struct track *out, const source *login_src, const char *login) {
+    struct load_ctx c = { out, 0, MAXT, NULL };
+    int any = 0;
+    for (int i = 0; g_sources[i]; i++) {
+        const source *s = g_sources[i];
+        g_src_n[i] = -1;
+        if (!src_enabled(s) && s != login_src) continue;
+        int before = c.n;
+        c.src = s;
+        int n = s->load(L, s == login_src ? login : NULL, add_cb, &c, MAXT - c.n);
+        if (n < 0) {
+            for (int k = before; k < c.n; k++) track_free(&out[k]);
+            c.n = before;
+            L("%s: not loaded (%s)", s->id, s->status());
+            continue;
+        }
+        g_src_n[i] = c.n - before;
+        any = 1;
     }
-    L("jellyfin: %d tracks", c.n);
+    if (!any) return -1;
+    L("library: %d tracks", c.n);
     return c.n;
+}
+static const char *src_summary(void) {   // "Jellyfin 2397, Local 120"
+    static char b[160]; size_t m = 0; b[0] = 0;
+    for (int i = 0; g_sources[i]; i++)
+        if (g_src_n[i] >= 0) m += (size_t)snprintf(b + m, sizeof b - m, "%s%s %d", m ? ", " : "", g_sources[i]->name, g_src_n[i]);
+    return b;
 }
 
 // ---------------- play order and queue ----------------
@@ -189,10 +238,10 @@ static void toggle_shuffle(void) {
 }
 // "reload": the library again; the playing track and the queue are kept (matched by item id). Old labels are
 // leaked on purpose: a reply may be using one. Returns 0 ok.
-static int reload_library(const char *login) {
+static int reload_library(const source *login_src, const char *login) {
     struct track *nt = calloc(MAXT, sizeof *nt);
-    if (!nt) return jf_error("out of memory loading the Jellyfin library");
-    int n = load_library(nt, login);
+    if (!nt) { L("reload: out of memory"); return -1; }
+    int n = load_library(nt, login_src, login);
     if (n < 0) { free(nt); if (!login) notify("%s: refresh failed (see radio.log)", APP_NAME); return -1; }
     int map_cur = -1;
     if (login || !n) {
@@ -200,7 +249,7 @@ static int reload_library(const char *login) {
         g_override = -1;
     } else {
         #define REMAP(i) do { int o_ = (i), r_ = -1; if (o_ >= 0 && o_ < g_nt) for (int k_ = 0; k_ < n; k_++) \
-            if (!strcmp(nt[k_].id, g_t[o_].id)) { r_ = k_; break; } (i) = r_; } while (0)
+            if (nt[k_].src == g_t[o_].src && !strcmp(nt[k_].key, g_t[o_].key)) { r_ = k_; break; } (i) = r_; } while (0)
         map_cur = g_cur; REMAP(map_cur);
         int q = 0;
         for (int k = 0; k < g_nq; k++) { int i = g_q[k]; REMAP(i); if (i >= 0) g_q[q++] = i; }
@@ -210,7 +259,8 @@ static int reload_library(const char *login) {
     }
     struct track *old = g_t;
     int was = g_nt;
-    g_t = nt; g_nt = n; g_jf_ok = 1;
+    g_t = nt; g_nt = n; g_lib_ok = 1;
+    for (int k = 0; k < was; k++) free(old[k].key);   // (play() keeps its own copies of what it uses)
     free(old);
     if (map_cur >= 0) g_cur = map_cur; else if (g_cur >= g_nt) g_cur = 0;
     if (g_pos >= g_nt) g_pos = 0;
@@ -226,7 +276,7 @@ static long g_lastq;                // frames still queued at the last check
 static int g_user_pause, g_paused, g_active, g_game_ok;
 static int g_heard = 1;              // the queue drains: someone plays it (else: another station, radio off, the pause menu)
 static const char *state_str(void) { return g_paused ? "paused" : g_heard ? "playing" : "idle"; }
-static char g_title[330];
+static char g_title[330], g_artist[160], g_song[200];   // now playing: "Artist - Title", and the two parts
 static uint64_t g_station;
 static int g_cover;
 static double g_start;
@@ -245,9 +295,9 @@ static void update_label(void) {
     char ctl[112], art[192], tit[192], lbl[256];
     snprintf(ctl, sizeof ctl, "~n~~n~~INPUT_SCRIPT_LT~ ~INPUT_SCRIPT_RT~ Skip   ~INPUT_SCRIPT_LS~ Shuffle: %s",
              g_shuffle ? "On" : "Off");
-    const char *sep = strstr(g_title, " - ");
-    size_t room = 191 - strlen(APP_NAME "~n~~n~") - strlen(ctl), an = sep ? (size_t)(sep - g_title) : 0;
-    const char *ti = sep ? sep + 3 : g_title;
+    const char *ar = g_song[0] ? g_artist : "";
+    size_t room = 191 - strlen(APP_NAME "~n~~n~") - strlen(ctl), an = strlen(ar);
+    const char *ti = g_song[0] ? g_song : g_title;
     size_t tn = strlen(ti);
     if (tn + an > room) {                      // share the room: the artist gets at most half
         size_t ta = room - (an < room / 2 ? an : room / 2);
@@ -256,7 +306,7 @@ static void update_label(void) {
         tn = ta;
     }
     cut_utf8(tit, sizeof tit, ti, tn);
-    cut_utf8(art, sizeof art, g_title, an);
+    cut_utf8(art, sizeof art, ar, an);
     if (!g_title[0]) snprintf(lbl, sizeof lbl, "%s%s", APP_NAME, ctl);
     else if (art[0]) snprintf(lbl, sizeof lbl, "%s~n~%s~n~%s%s", APP_NAME, tit, art, ctl);
     else snprintf(lbl, sizeof lbl, "%s~n~%s%s", APP_NAME, tit, ctl);
@@ -333,10 +383,13 @@ static int do_cmd(const char *c) {
         if (i >= 0 && i < g_nt && g_nq < MAXQ) { g_q[g_nq++] = i; notify("Queued: %.80s", g_t[i].label); }
         return C_NONE;
     }
-    if (!strncmp(c, "login", 5)) {
+    if (!strncmp(c, "login", 5)) {   // "login <url>\t<user>\t<pass>" (Jellyfin) or "login <source> <fields>"
+        const source *ls = &src_jellyfin; const char *f = c[5] ? c + 6 : c + 5;
+        { const char *sp = strchr(f, ' '), *tb = strchr(f, '\t'); const source *x;
+          if (sp && (!tb || sp < tb) && (x = src_by_id(f, (size_t)(sp - f)))) { ls = x; f = sp + 1; } }
         if (c[5] != ' ') jf_error("invalid Jellyfin login fields");
-        else if (!reload_library(c + 6)) {
-            g_title[0] = 0;
+        else if (!reload_library(ls, f)) {
+            g_title[0] = g_song[0] = 0;
             g_outf = g_lastq = 0;
             write_nowplaying("");
             update_label();
@@ -345,8 +398,8 @@ static int do_cmd(const char *c) {
         return C_NONE;
     }
     if (!strncmp(c, "reload", 6)) {
-        if (!reload_library(NULL) && !g_nt) {
-            g_title[0] = 0;
+        if (!reload_library(NULL, NULL) && !g_nt) {
+            g_title[0] = g_song[0] = 0;
             write_nowplaying("");
             update_label();
             return C_JUMP;
@@ -406,14 +459,14 @@ static int diag(char *d, size_t n) {
         "uptime: %.0fs\n"
         "state: %s\n"
         "track: %d/%d  \"%s\"\n"
-        "library: %d tracks (server %s), shuffle=%d, queued %d\n"
+        "library: %d tracks (%s), shuffle=%d, queued %d\n"
         "game: pid %d, %s, station %s\n"
         "radio feed: %s, buffered %.2f s\n"
         "tracks played: %d\n"
         "errors: %d\n",
         APP_NAME, APP_VERSION, now_s() - g_start, g_paused ? "paused" : "playing",
         g_nt ? g_cur + 1 : 0, g_nt, g_title,
-        g_nt, g_jf_ok ? "ok" : "not reached", g_shuffle, g_nq,
+        g_nt, g_lib_ok ? src_summary() : "no source answered", g_shuffle, g_nq,
         (int)game_pid(), g_game_ok ? "attached" : "waiting", g_station ? "The Vault" : "tuned",
         g_active ? "active" : "idle", pt_buffered() / (double)RATE,
         g_played, g_errors);
@@ -572,10 +625,28 @@ static int poll_cmd(void) {
         if (n > 127) n = 127;
         c[n] = 0;
         while (n && (c[n - 1] == '\n' || c[n - 1] == '\r')) c[--n] = 0;
-        if (strncmp(c, "np", 2) && strncmp(c, "status", 6) && strncmp(c, "spk", 3) && strncmp(c, "gs", 2) && strcmp(c, "jf") && strcmp(c, "stations")) L("ctl: %s", c);
+        if (strncmp(c, "np", 2) && strncmp(c, "status", 6) && strncmp(c, "spk", 3) && strncmp(c, "gs", 2) && strcmp(c, "jf") && strcmp(c, "src") && strcmp(c, "stations")) L("ctl: %s", c);
         char a[1400];
         int m = -1;
         if (!strcmp(c, "jf")) m = snprintf(a, sizeof a, "%s", jf_status());
+        else if (!strcmp(c, "src")) {   // "<id>\t<on 0/1>\t<tracks, -1 = none>\t<status>" per source, one per line
+            m = 0;
+            for (int i = 0; g_sources[i] && m < (int)sizeof a; i++)
+                m += snprintf(a + m, sizeof a - (size_t)m, "%s%s\t%d\t%d\t%s", i ? "\n" : "", g_sources[i]->id,
+                              src_enabled(g_sources[i]), g_src_n[i], g_sources[i]->status());
+        }
+        else if (!strncmp(c, "srcon ", 6) || !strncmp(c, "srcoff ", 7)) {   // enable / disable a source: "ok" (then "reload")
+            int on = c[4] == 'n'; const char *id = c + (on ? 6 : 7); const source *x = src_by_id(id, strlen(id));
+            if (!x) m = snprintf(a, sizeof a, "err source");
+            else {
+                char nl[64] = ""; size_t k = 0;
+                for (int i = 0; g_sources[i]; i++)
+                    if (g_sources[i] == x ? on : src_enabled(g_sources[i])) k += (size_t)snprintf(nl + k, sizeof nl - k, "%s%s", k ? "," : "", g_sources[i]->id);
+                snprintf(g_srcs, sizeof g_srcs, "%s", nl); save_setting("sources", g_srcs);
+                L("sources: %s", g_srcs);
+                m = snprintf(a, sizeof a, "ok");
+            }
+        }
         else if (!strncmp(c, "status", 6))
             m = snprintf(a, sizeof a, "%s %d/%d vol %d mode %s %s", state_str(),
                          g_nt ? g_cur + 1 : 0, g_nt, g_volume, g_mode_car ? "car" : "always", g_title);
@@ -700,37 +771,40 @@ static int wait_room(void) {
 }
 
 static int play(int i) {
-    struct track track = g_t[i];
-    const struct track *t = &track;
-    char why[160];
-    snprintf(g_title, sizeof g_title, "%s", t->label);
+    const source *src = g_t[i].src;
+    static char key[512];             // (a reload during the track frees g_t's strings)
+    int secs = g_t[i].secs;
+    char why[160], inf[96];
+    snprintf(key, sizeof key, "%s", g_t[i].key);
+    snprintf(g_title, sizeof g_title, "%s", g_t[i].label);
+    snprintf(g_artist, sizeof g_artist, "%s", g_t[i].artist);
+    snprintf(g_song, sizeof g_song, "%s", g_t[i].title);
+    if (g_cover) cover_track(src, key, g_t[i].album_key);
     update_label();
     g_outf = 0; g_lastq = 0;
-    jf_pcm *p = jf_pcm_open(t->id, RATE, 0, why, sizeof why);
+    void *p = src->open(key, 0, why, sizeof why);
     if (!p) {
         g_errors++;
-        L("track %d (%s): cannot open: %s", i, t->id, why);
+        L("track %d (%s %s): cannot open: %s", i, src->id, key, why);
         for (int k = 0; k < 10; k++) { int c = poll_cmd(); if (!c) c = poll_game(); if (c) return c; usleep(50000); }
         return C_NEXT;
     }
-    int rate, ch;
-    jf_pcm_format(p, &rate, &ch);
+    src->info(p, inf, sizeof inf);
     g_played++;
-    L("playing track %d %s (%d Hz, %d ch from the server, %d s)", i, t->id, rate, ch, t->secs);
+    L("playing track %d %s %s (%s, %d s)", i, src->id, key, inf, secs);
     if (!g_paused) write_nowplaying(g_title);
-    if (g_cover) cover_track(t->id, t->album);
     if (g_track_notify && pt_active()) notify("\xe2\x99\xaa %s", g_title);
     static int16_t buf[PKT * 2];
     int cmd = C_NONE, again = 0;
     for (;;) {
         if ((cmd = wait_room())) break;
-        long k = jf_pcm_read(p, buf, PKT);
-        if (k <= 0 && t->secs > 0 && g_outf < (long long)(t->secs - 3) * RATE && again < 3) {
-            // cut short (an error, or the server dropped a stream held while nobody listened): on from there
+        long k = src->read(p, buf, PKT);
+        if (k <= 0 && secs > 0 && g_outf < (long long)(secs - 3) * RATE && again < 3) {
+            // cut short (an error, or a server dropped a stream held while nobody listened): on from there
             int at = (int)(g_outf / RATE);
-            L("track %d: stream %s at %d of %d s: opening it again from there", i, k < 0 ? "error" : "ended", at, t->secs);
-            jf_pcm_close(p);
-            p = jf_pcm_open(t->id, RATE, at, why, sizeof why);
+            L("track %d: stream %s at %d of %d s: opening it again from there", i, k < 0 ? "error" : "ended", at, secs);
+            src->close(p);
+            p = src->open(key, at, why, sizeof why);
             again++;
             if (p) continue;
             L("track %d: cannot open again: %s", i, why);
@@ -742,7 +816,7 @@ static int play(int i) {
         pt_push(buf, (int)k);
         g_outf += k;
     }
-    jf_pcm_close(p);
+    src->close(p);
     return cmd;
 }
 
@@ -794,9 +868,9 @@ int main(void) {
     srand((unsigned)time(NULL));
     g_t = calloc(MAXT, sizeof *g_t);
     if (!g_t) { L("out of memory"); return 1; }
-    int n = load_library(g_t, NULL);
-    if (n >= 0) { g_nt = n; g_jf_ok = 1; }   // (the count goes in the radio wheel notification: this runs at the game's launch)
-    else notify("%s: Jellyfin unavailable. Open the phone app for setup.", APP_NAME);
+    int n = load_library(g_t, NULL, NULL);
+    if (n >= 0) { g_nt = n; g_lib_ok = 1; }   // (the count goes in the radio wheel notification: this runs at the game's launch)
+    else notify("%s: no music found. Open the phone app for setup.", APP_NAME);
     set_order(g_shuffle, -1);
 
     if (g_foot || g_pad_car) spk_prepare(L);   // (the only time the speaker service may be loaded: see spk.c)

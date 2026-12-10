@@ -12,6 +12,8 @@ typedef struct {
     char album_id[40];    // AlbumId, "" if none
     char name[160];       // Name
     char artist[160];     // AlbumArtist, else Artists[0]
+    char album[160];      // Album, "" if none
+    int  track_no;        // IndexNumber, 0 = unknown
     int  secs;            // RunTimeTicks / 10^7, 0 = unknown
 } jf_item;
 
