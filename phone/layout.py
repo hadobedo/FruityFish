@@ -118,9 +118,10 @@ def screen():
     vol = stepper('Volume', 'FF_VOL', 'Volume', binding=bind_text(TEXT(4)), w=640, h=80, vw=200)
     shuf = stack('STACK_Shuffle', [button('FF_SHUFFLE', 'Shuffle', 240, 80, content=shuffle_look())], LP(ha='HALIGN_CENTER'),
                  horizontal=True, behaviors=[row_nav()])
-    # the focusable rows in one navigable column (a bare stepper between row_nav() stacks was skipped by Down)
-    controls = stack('STACK_Controls', [transport, shuf, vol], LP(ha='HALIGN_CENTER'), padding=12, behaviors=[nav(None)])
-    return stack('STACK_Player', [art, title, artist, progress, times, status, controls], LP(), padding=10)
+    # volume: a column of its own with nav(None), as Settings' rows (a bare stepper next to row_nav() rows was skipped
+    # by Down; inside one nav(None) column with them, too)
+    volc = stack('STACK_Vol', [vol], LP(ha='HALIGN_CENTER'), padding=0, behaviors=[nav(None)])
+    return stack('STACK_Player', [art, title, artist, progress, times, status, transport, shuf, volc], LP(), padding=10)
 
 def switch_row(name, text, ev, on):
     """A row with an on/off switch (shown for the STATE values in on). Cross or Left / Right flip it (ev)."""
@@ -131,16 +132,16 @@ def switch_row(name, text, ev, on):
     return panel('BTN_' + name, look, LP(640, 80, ha='HALIGN_CENTER'), [focusable(), selectable(event(ev)), adjustable(ev)])
 
 def car_row():
-    """In the car: TV, TV + Controller or Controller, a < > stepper like On foot; the value is three labels over each
-    other shown by STATE bits 5 and 7 (no text slot left: texts 4 and 5 are the delay and On foot)."""
-    kids = [stepper('CarOut', 'FF_PADCAR', 'In a vehicle', text=' ', vw=300, minus='\u2039', plus='\u203a')]
+    """In a vehicle: TV, TV + Controller or Controller, a < > stepper like On foot; the value is three labels over each
+    other shown by STATE bits 5 and 7 (no text slot left), drawn inside the stepper (extra=) so it stays the column's
+    own focusable row (a panel around it was skipped by Up / Down)."""
     choices = [('Tv', 'TV', [v for v in range(256) if not v & 32]),
                ('Both', 'TV + Controller', [v for v in range(256) if v & 32 and not v & 128]),
                ('Pad', 'Controller', [v for v in range(256) if v & 32 and v & 128])]
-    for name, t, on in choices:   # in the value box of stepper(): vw 300, right margin 20 + 56
-        kids.append(label('TXT_CarOut%s' % name, t, 'WIDGET_SUBHEADER_TEXT', LP(300, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, 76, 0)),
-                          color=WHITE, size=34, halign='CENTER', binding=bind_alpha(STATE, {v: 100 for v in on}, default=0)))
-    return panel('PAN_CarOut', kids, LP(640, 88, ha='HALIGN_CENTER'))
+    labels = [label('TXT_CarOut%s' % name, t, 'WIDGET_SUBHEADER_TEXT', LP(300, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, 76, 0)),
+                    color=WHITE, size=34, halign='CENTER', binding=bind_alpha(STATE, {v: 100 for v in on}, default=0))
+              for name, t, on in choices]   # in the value box of stepper(): vw 300, right margin 20 + 56
+    return stepper('CarOut', 'FF_PADCAR', 'In a vehicle', text=' ', vw=300, minus='\u2039', plus='\u203a', extra=labels)
 
 def speaker_settings():
     """The radio away from the car stereo (the speaker service in the radio payload): on foot through the TV and / or
@@ -207,9 +208,15 @@ def info(name, lines):
 @app.page(SETTINGS)
 def settings_page():
     return stack('STACK_SettingsPage', [heading('Where the music plays'), speaker_settings(), heading('App'), settings()]
-                 + [heading('Music server'),
-                    stack('STACK_Login', [button('FF_REFRESH', 'Sign in', 340, 80, size=34)], LP(ha='HALIGN_CENTER'), horizontal=True, behaviors=[row_nav()])]
-                 + info('', ['Opens the PS5 browser: server, username,', 'password. PS button to come back.']), LP(m=(0, 16, 0, 0)), padding=8)
+                 + [heading('Jellyfin server'),
+                    # the server's address and the signed-in user (TEXT(2) / TEXT(3) on this page; app.c from the radio's "jf")
+                    label('TXT_JfServer', ' ', 'WIDGET_SUBHEADER_TEXT', LP(W - 56, ha='HALIGN_CENTER'), color=WHITE, size=32,
+                          behaviors=[marquee()], halign='CENTER', binding=bind_text(TEXT(2))),
+                    label('TXT_JfUser', ' ', 'WIDGET_SUBHEADER_TEXT', LP(W - 56, ha='HALIGN_CENTER'), color=MED, size=30,
+                          halign='CENTER', binding=bind_text(TEXT(3))),
+                    stack('STACK_Login', [button('FF_REFRESH', 'Sign in / change server', 460, 80, size=34)], LP(ha='HALIGN_CENTER'),
+                          horizontal=True, behaviors=[row_nav()])]
+                 + info('', ['Opens the PS5 browser: server URL, username and', 'password. PS button to come back.']), LP(m=(0, 16, 0, 0)), padding=8)
 
 @app.page(1)
 def up_next():

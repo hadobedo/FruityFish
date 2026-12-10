@@ -84,7 +84,17 @@ static void speaker_poll(void) {
 static void page_texts(void) {   // the slots shared between pages: TEXT(2) list / status, TEXT(4) delay / volume
     char v[16];
     if (g_page == 0) { phone_text(2, g_status); snprintf(v, sizeof v, "%d%%", g_vol); phone_text(4, v); }
-    else if (g_page == 3) phone_text(4, g_delay_tx);
+    else if (g_page == 3) {   // Settings: the delay, and the Jellyfin server / user from the radio's "jf"
+        phone_text(4, g_delay_tx);
+        char r[300], sv[300] = " ", us[200] = " ";
+        if (radio_cmd("jf", r, sizeof r) || !r[0]) snprintf(sv, sizeof sv, "The radio is not running");
+        else if (!strncmp(r, "ok ", 3)) {
+            char *at = strrchr(r + 3, '@');
+            if (at) { *at = 0; snprintf(sv, sizeof sv, "Server: %.240s", at + 1); snprintf(us, sizeof us, "Signed in as %.150s", r + 3); }
+            else snprintf(sv, sizeof sv, "%.250s", r + 3);
+        } else snprintf(sv, sizeof sv, "Not signed in: %.250s", !strncmp(r, "error ", 6) ? r + 6 : r);
+        phone_text(2, sv); phone_text(3, us);
+    }
 }
 static int g_tri = 1;   // Triangle opens us (the switch on page 0)
 static int g_widget = 1;   // the home screen widget (the card) shown; off while <dir>/widget-off exists
