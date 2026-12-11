@@ -3,7 +3,7 @@
   "name": "FruityMusic radio",
   "version": "0.2.1",
   "description": "Plays your Jellyfin, Plex or local music on the GTA VI radio",
-  "changes": "Now updates while you play (FruitBasket 0.2.1)",
+  "changes": "Now updates while you play (FruitBasket 0.2.1). Game stations play on the controller on foot again",
   "kind": "payload",
   "start": "game",
   "stop": "clean",
