@@ -20,10 +20,11 @@ It's its own station on the radio wheel, with your album art, plus a phone app f
 
 ## How to use
 
-1. Install FruityMusic from FruitBasket's Get Apps.
-2. In the phone app, go to Library > Music sources > Sign in & manage. For local files, put MP3, FLAC, WAV or Ogg in
+1. Install the latest [FruitBasket](https://github.com/hadobedo/FruitBasket/releases/latest).
+2. Install FruityMusic from Get Apps in FruitBasket.
+3. In the phone app, go to Library > Music sources > Sign in & manage. For local files, put MP3, FLAC, WAV or Ogg in
    `/data/fruitymusic/music/` or a `music/` folder on a USB drive.
-3. Tune the radio to FruityMusic, or press Play on the phone. With the radio wheel open, R2 / L2 skip and L3 shuffles.
+4. Tune the radio to FruityMusic, or press Play on the phone. With the radio wheel open, R2 / L2 skip and L3 shuffles.
 
 The radio joins about a minute after the game starts. No FruitBasket store access? Send `install-fruitymusic.elf`
 from [Releases](../../releases/latest) to port 9021 once.
