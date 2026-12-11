@@ -20,10 +20,13 @@ library, the game's stations and a home screen widget.
 ## What it does
 
 - Plays your music as a station on the radio wheel, in vehicles and on foot (no headphones needed)
+- Dialogue and gunshots stay clear while it plays on foot. The game's headphones muffle is a switch in Settings if you
+  want it
 - Plays on the TV, the controller speaker or both. In a vehicle the controller can play along with the car radio
 - Changes the game's own stations from the phone, too
 - Plays your music at the same loudness as the game's stations
 - Separate TV and controller volume, and optionally separate on-foot and vehicle volume
+- Set On foot or In a vehicle to Off and it pauses there
 
 <p align="center">
   <img src="docs/readme/station.jpg" alt="A game station playing, changed from the phone" width="32%">
