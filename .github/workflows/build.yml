@@ -1,6 +1,8 @@
 # Builds the radio payload (fruitymusic.elf) and the phone app (FruitBasket app) from source. On a v* tag it also
 # publishes them as a GitHub release, which FruitBasket repos mirror.
 # While FruitBasket (the submodule) is private, set the FRUITBASKET_TOKEN secret to a token that can read it.
+# A release then asks FruitBasket-repo to pick it up (STORE_TOKEN: a token that can run its workflows); without the
+# secret the store still adds it within the hour.
 name: build
 on:
   push:
@@ -15,6 +17,8 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
+    env:
+      STORE_TOKEN: ${{ secrets.STORE_TOKEN }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,3 +51,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" out/* --title "FruityMusic $GITHUB_REF_NAME" --generate-notes
+      - name: Store
+        if: startsWith(github.ref, 'refs/tags/v') && env.STORE_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ secrets.STORE_TOKEN }}
+        run: gh api repos/hadobedo/FruitBasket-repo/dispatches -f event_type=release
