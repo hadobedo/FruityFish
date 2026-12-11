@@ -12,11 +12,6 @@ own station on the radio wheel, with your album art on it.
 It also comes with a phone app for [FruitBasket](https://github.com/hadobedo/FruitBasket): now playing, up next, your
 library, the game's stations and a home screen widget.
 
-<p align="center">
-  <img src="docs/radio.jpg" alt="FruityMusic on the radio wheel, with the track's album art" width="71%">
-  <a href="https://github.com/hadobedo/FruitBasket"><img src="docs/phone.jpg" alt="FruityMusic's phone app: now playing" width="23.6%"></a>
-</p>
-
 ## What it does
 
 - Plays your music as a station on the radio wheel, in vehicles and on foot (no headphones needed)
