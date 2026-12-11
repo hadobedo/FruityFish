@@ -484,6 +484,12 @@ static int do_cmd(const char *c) {
         L("mode %s (no effect)", g_mode_car ? "car" : "always");
         return C_NONE;
     }
+    if (!strncmp(c, "muffle", 6)) {   // "muffle on|off": the game's headphones muffle the world while its radio plays on foot
+        g_headphone_muffle = strstr(c + 6, "on") != NULL || strchr(c + 6, '1') != NULL;
+        save_setting("headphone_muffle", g_headphone_muffle ? "1" : "0");
+        L("headphones muffle %s", g_headphone_muffle ? "on" : "off");
+        return C_NONE;
+    }
     if (!strncmp(c, "split", 5)) {   // "split on|off": separate on-foot / vehicle levels (both start at the current Media)
         g_split = strstr(c + 5, "on") != NULL || strchr(c + 5, '1') != NULL;
         save_setting("split_volume", g_split ? "1" : "0");
@@ -1065,9 +1071,9 @@ static int poll_cmd(void) {
         }
         else if (!strncmp(c, "diag", 4)) m = diag(a, sizeof a);
         else if (!strncmp(c, "spk", 3))   // the speaker settings (phone app's Settings page)
-            m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d", g_foot,
+            m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d", g_foot,
                          out_name(g_foot_out), g_pad_car, g_foot_vol, g_sync_ms, spk_connected(), g_car_lead, g_pocket, spk_mode(),
-                         g_game_ok ? pt_radio_on() : -1, g_game_ok ? pt_in_vehicle() : 0, g_media, g_split, g_lvl_foot, g_lvl_car, g_overall, g_pad_vol, spk_version() >= 7);
+                         g_game_ok ? pt_radio_on() : -1, g_game_ok ? pt_in_vehicle() : 0, g_media, g_split, g_lvl_foot, g_lvl_car, g_overall, g_pad_vol, spk_version() >= 7, g_headphone_muffle);
         if (m >= 0) {
             if (m > (int)sizeof a - 1) m = (int)sizeof a - 1;
             sendto(g_ctl, a, (size_t)m, 0, (struct sockaddr *)&from, fl);

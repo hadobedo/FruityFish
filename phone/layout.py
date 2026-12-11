@@ -6,7 +6,7 @@ Pages (FruitBasket 0.2.0: 13 of them; page n is index n, app.c P_*): tabs 0 Now 
 with phone_page), 11 an album (its tracks), 12 the same from an artist (so Back goes there); 7 About.
 Values (app.c):
   INT(4): the transport glyph: bit 0 a game station, bit 1 playing (0/1 Play, 2 Pause, 3 Stop); INT(5): the shuffle button (now_playing);
-  INT(6): bit 0 station shuffle on, bit 1 separate on-foot / vehicle volume (Settings)
+  INT(6): bit 0 station shuffle on, bit 1 separate on-foot / vehicle volume, bit 2 headphones muffle (Settings)
   INT(0) / INT(1): the track's elapsed / length ms; length 0 (a game station: always) hides the bar and times (Settings: the controller delay and its max)
   INT(2) (STATE): bit 0 playing, 1 shuffle, 2 Triangle opens us, 3 the home screen widget, 4 radio on foot, 5 the controller in
          the car, 6 pocket radio, 7 the car: the controller alone
@@ -341,13 +341,17 @@ def switch_cell(name, text_, ev, on, sep=True, static=None):
     return cell('CELL_' + name, text_, sep=sep, behaviors=[focusable(), selectable(event(ev)), adjustable(ev)], extra=[sw])
 def hop_cell():
     """Station shuffle: on a game station, a new station when each song ends (Now Playing's shuffle button turns it off / on)."""
-    sw = switch('SwHop', lambda: bind_alpha(INT(6), {1: 100, 3: 100}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
+    sw = switch('SwHop', lambda: bind_alpha(INT(6), {v: 100 for v in range(8) if v & 1}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
     return cell('CELL_Hop', 'Station shuffle', behaviors=[focusable(), selectable(event('FF_HOP')), adjustable('FF_HOP')], extra=[sw],
                 sub_binding=bind_text(TEXT(7)))
 def split_cell():
     """Separate on-foot and vehicle volume (INT(6) bit 1): Now Playing's Volume pill is the level of where you are."""
-    sw = switch('SwSplit', lambda: bind_alpha(INT(6), {2: 100, 3: 100}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
+    sw = switch('SwSplit', lambda: bind_alpha(INT(6), {v: 100 for v in range(8) if v & 2}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
     return cell('CELL_SplitVol', 'Separate vehicle volume', behaviors=[focusable(), selectable(event('FF_SPLITVOL')), adjustable('FF_SPLITVOL')], extra=[sw])
+def muffle_cell():
+    """The game's headphones muffle the world while its radio plays on foot (INT(6) bit 2; off by default)."""
+    sw = switch('SwMuffle', lambda: bind_alpha(INT(6), {v: 100 for v in range(8) if v & 4}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
+    return cell('CELL_Muffle', 'Headphones muffle the game', sep=False, behaviors=[focusable(), selectable(event('FF_MUFFLE')), adjustable('FF_MUFFLE')], extra=[sw])
 # Where it plays: the value box holds the longest choice ("TV + Controller" is ~380 wide at pt(17): a 300 box cut it to
 # "TV + Contro..."). Between the title and the keys there's room for ~360, so these values are a size smaller.
 OUT_VW, OUT_SIZE = 360, pt(15)
@@ -367,7 +371,8 @@ def settings():
               split_cell()]
     plays = [cstep('FootOut', 'FF_FOOTOUT', 'On foot', binding=bind_text(TEXT(5)), vw=OUT_VW, size=OUT_SIZE, minus='‹', plus='›'),
              hair('RECT_Sep'), car_row(), hair('RECT_Sep'),
-             cslider('Delay', 'FF_SYNC', 'Controller delay', INT(0), INT(1), binding=bind_text(TEXT(4)), hint='Tap for 1 ms · hold to go faster')]
+             cslider('Delay', 'FF_SYNC', 'Controller delay', INT(0), INT(1), binding=bind_text(TEXT(4)), hint='Tap for 1 ms · hold to go faster'),
+             hair('RECT_Sep'), muffle_cell()]
     app_rows = [switch_cell('Triangle', 'Triangle opens FruityMusic', 'FF_TRIANGLE', TRI_ON),
                 switch_cell('Widget', 'Home screen widget', 'FF_WIDGET', WIDGET_ON),
                 hop_cell(),
