@@ -69,6 +69,7 @@ static int g_shuffle = 1, g_volume = 35, g_mode_car = 1, g_track_notify, g_stati
 static char g_srcs[64] = "jellyfin,plex,local";   // radio.txt sources=: the enabled sources, in library order
 static int g_pocket;   // the phone shows the game station the car plays (pocket radio)
 static int g_foot = 1, g_foot_out = SPK_TV, g_pad_car, g_foot_vol = 60, g_sync_ms, g_car_lead = -30, g_our_lead = 0;   // the speaker service (spk/)
+static int g_headphone_muffle;
 // car_lead_ms / our_lead_ms: measured by ear in the car (controller vs the car radio): all stations / ours on top
 // Its volume follows the game's Media level (Settings > Audio: the radio everywhere) times Overall; foot_volume is a
 // trim on top (60: the game's radio plays our PCM quieter than full scale, so 10 here sounds like the car radio).
@@ -120,6 +121,8 @@ static void load_settings(void) {
                   "station=vault\n"
                   "# foot=1: keep playing on foot (without the game's headphones), through foot_out: tv, pad (the controller\n"
                   "# speaker) or both. pad_car=1: the controller speaker also plays in the car, 2: only it (the TV silent). foot_volume: 0..100\n"
+                  "# headphone_muffle=1: keep the game's muffling while your music plays with in-game headphones equipped\n"
+                  "headphone_muffle=0\n"
                   "# sync_ms: lines the controller up with the TV: < 0 holds the controller back (a TV on Bluetooth speakers is late),\n# > 0 holds the TV back (on foot, TV + Controller)\n"
                   "foot=1\nfoot_out=tv\npad_car=0\nfoot_volume=60\nsync_ms=0\npocket=1\n", f);
             fclose(f);
@@ -138,6 +141,7 @@ static void load_settings(void) {
         else if (!strncmp(l, "skip=", 5)) { snprintf(g_skip, sizeof g_skip, "%.7s", l + 5); g_skip[strcspn(g_skip, "\r\n")] = 0; }
         else if (!strncmp(l, "station=", 8)) g_station_mode = strncmp(l + 8, "tuned", 5) != 0;
         else if (!strncmp(l, "foot=", 5)) g_foot = atoi(l + 5) != 0;
+        else if (!strncmp(l, "headphone_muffle=", 17)) g_headphone_muffle = atoi(l + 17) != 0;
         else if (!strncmp(l, "foot_out=", 9)) g_foot_out = out_of(l + 9);
         else if (!strncmp(l, "pad_car=", 8)) { g_pad_car = atoi(l + 8); if (g_pad_car < 0 || g_pad_car > 2) g_pad_car = 1; }
         else if (!strncmp(l, "pocket=", 7)) { g_pocket = atoi(l + 7) != 0; has_pocket = 1; }
@@ -1148,11 +1152,16 @@ static int poll_game(void) {
     }
     if (t - g_follow_t >= 0.05) {   // getting in / out: checked 20 times a second (the switch is heard at once)
         g_follow_t = t;
+        int v = pt_in_vehicle();
+        if (g_game_ok) {
+            int speaker = !v && !g_paused && !g_headphone_muffle && spk_mode() == 1 && spk_connected();
+            game_foot_mix(!v, speaker ? (g_station ? g_station : game_tuned()) : 0);
+        }
         if (g_game_ok && g_station) {   // in / out of a vehicle: one station. The station the radio you left played (the car's
             // radio, or the on-foot one) goes to the radio you get to, once the game has switched (it picks its own: the
             // car's last station, or the on-foot one's). Retried for 3 s; a station change of your own in that time wins
             static int veh = -1; static uint64_t last_st, carry; static double sw_t; static int tries;
-            int v = pt_in_vehicle(), on = pt_radio_on(); uint64_t tn = game_tuned();
+            int on = pt_radio_on(); uint64_t tn = game_tuned();
             if (veh >= 0 && v != veh) {
                 carry = last_st; sw_t = t; tries = 0; L("follow: %s, carry %llx", v ? "in a vehicle" : "on foot", (unsigned long long)carry);
                 if (carry && carry != g_station) spk_hold(1);   // in / out with a game station: ours waits for it (a car radio
@@ -1372,6 +1381,7 @@ int main(void) {
     pt_pause(1);
     if (g_cover) cover_stop();
     pt_mute_list(0);
+    game_foot_mix_restore();
     if (g_station) game_station_restore();
     notify("%s stopped", APP_NAME);
     L("stopped");

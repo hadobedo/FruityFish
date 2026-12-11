@@ -30,7 +30,8 @@ void spk_carlead(int ms) { atomic_store(&g_carlead, ms); }
 static atomic_int g_ourlead;
 void spk_ourlead(int ms) { atomic_store(&g_ourlead, ms); }
 static int g_sent_padvol = -1;
-static int g_fd = -1, g_tried, g_route = -1, g_sent_vol = -1, g_sent_sync = -100000;
+static atomic_int g_fd = -1;
+static int g_tried, g_route = -1, g_sent_vol = -1, g_sent_sync = -100000;
 static pthread_t g_th;
 
 void spk_set(int foot, int out, int pad_car, int vol, int sync_ms) {

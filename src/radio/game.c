@@ -72,7 +72,8 @@ static uint64_t g_donor_as, g_row_lent, g_row_icon0; static uint8_t g_donor_f0; 
 #define TX_COUNT     0xEB6B244ull
 #define TX_LOADED    0xEB6B258ull
 // Our data in the game (phoned's data space, fb_data_alloc: one block per game run, by tag): the song-line station
-// (+0), the on-foot radio mailbox (+0x40, the wheel gate's flag at +0x7C), two label buffers used in turn (+0x100,
+// (+0), the on-foot radio mailbox (+0x40, the wheel gate's flag at +0x7C), the on-foot mix policy (+0x80),
+// two label buffers used in turn (+0x100,
 // +0x1C0, 0xC0 each). Older builds kept these at fixed places in the page slack after the image's bss (OLD_*):
 // still recognized there (a game started with an older build).
 static uint64_t data_ptr(uint32_t off);
@@ -1472,6 +1473,84 @@ static int foot_request(uint64_t E, uint64_t st, int on) {
     }
     L("foot radio: request %u not picked up in 200 ms (the on-foot radio is not updating?)", seq);
     return -3;
+}
+
+// The powered ped emitter calls the local-player predicate here before starting the headphone mix scene. Returning
+// false at this call alone makes the game fade out any active scene, like turning off the radio. Power stays on.
+#define FOOT_MIX_CALL  0x979660ull
+#define FOOT_MIX_LOCAL 0x4914E20ull
+static const uint8_t foot_mix_orig[8] = { 0xE8, 0xBB, 0xB7, 0xF9, 0x03, 0x84, 0xC0, 0x0F };
+static uint8_t g_foot_mix_call[8];
+static uint64_t g_foot_mix_data, g_foot_mix_state;
+
+static void foot_mix_code(uint8_t code[64], uint64_t data) {
+    static const uint8_t tpl[64] = {
+        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,             // movabs rax, policy address
+        0x48, 0x8B, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x1E, // mov rax, [rax]; test rax, rax; jz native
+        0x81, 0xBF, 0x08, 0x02, 0, 0, 0, 0, 0, 0,       // cmp dword [rdi+0x208], FOOT_OWNER (resolved power owner)
+        0x75, 0x09,                                        // jne station
+        0x83, 0xBF, 0xF4, 0x03, 0, 0, 0xFF, 0x75, 0x15,   // cmp dword [rdi+0x3F4], -1; jne off (no headphones)
+        0x48, 0x3B, 0x87, 0xC0, 0x01, 0, 0, 0x74, 0x0C,   // station: cmp rax, [rdi+0x1C0]; je off
+        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0,   // native: movabs rax, FOOT_MIX_LOCAL; jmp rax
+        0x31, 0xC0, 0xC3, 0xCC                            // off: xor eax, eax; ret
+    };
+    const uint64_t local = FOOT_MIX_LOCAL;
+    const uint32_t owner = FOOT_OWNER;
+    memcpy(code, tpl, sizeof tpl);
+    memcpy(code + 2, &data, sizeof data);
+    memcpy(code + 24, &owner, sizeof owner);
+    memcpy(code + 50, &local, sizeof local);
+}
+
+static int foot_mix_hook(void) {
+    uint64_t data = data_ptr(0x80), cave = cave_at(5, "fruitymusic.footmix", 64, FOOT_MIX_CALL);
+    if (!data || !cave) return -1;
+    uint8_t code[64], have[64], cur[8];
+    foot_mix_code(code, data);
+    int32_t rel = (int32_t)(cave - (FOOT_MIX_CALL + 5));
+    memcpy(g_foot_mix_call, foot_mix_orig, sizeof g_foot_mix_call);
+    memcpy(g_foot_mix_call + 1, &rel, sizeof rel);
+    if (code_rw(FOOT_MIX_CALL, cur, sizeof cur, 0) || code_rw(cave, have, sizeof have, 0)) {
+        L("foot mix: call or helper unreadable"); return -1;
+    }
+    if (memcmp(cur, foot_mix_orig, sizeof cur) && memcmp(cur, g_foot_mix_call, sizeof cur)) {
+        L("foot mix: unexpected call at %llx", (unsigned long long)FOOT_MIX_CALL); return -1;
+    }
+    if (memcmp(have, code, sizeof code) && (!blk_free(have, sizeof have) ||
+        code_rw(cave, code, sizeof code, 1) || code_rw(cave, have, sizeof have, 0) || memcmp(have, code, sizeof have))) {
+        L("foot mix: helper could not be installed"); return -1;
+    }
+    if (wr(data, &(uint64_t){0}, 8) || (memcmp(cur, g_foot_mix_call, sizeof cur) &&
+        (code_rw(FOOT_MIX_CALL, g_foot_mix_call, sizeof cur, 1) || code_rw(FOOT_MIX_CALL, cur, sizeof cur, 0) ||
+         memcmp(cur, g_foot_mix_call, sizeof cur)))) {
+        L("foot mix: call could not be installed"); return -1;
+    }
+    g_foot_mix_data = data;
+    L("foot mix: guard in (%llx -> %llx)", (unsigned long long)FOOT_MIX_CALL, (unsigned long long)cave);
+    return 0;
+}
+
+void game_foot_mix(int on_foot, uint64_t speaker_station) {
+    // 0: stock mix. 1: skip it for our power request without headphones. A station pointer also skips it
+    // while that station plays our music through the speaker service, including with headphones equipped.
+    uint64_t state = on_foot ? (speaker_station ? speaker_station : 1) : 0;
+    if (state == g_foot_mix_state) return;
+    if (!g_foot_mix_data) {
+        static double retry;
+        double now = now_s();
+        if (now < retry) return;
+        retry = now + 10;
+        if (foot_mix_hook()) return;
+    }
+    if (!wr(g_foot_mix_data, &state, sizeof state)) g_foot_mix_state = state;
+}
+
+void game_foot_mix_restore(void) {
+    if (!g_foot_mix_data) return;
+    game_foot_mix(0, 0);
+    uint8_t cur[8];
+    if (!code_rw(FOOT_MIX_CALL, cur, sizeof cur, 0) && !memcmp(cur, g_foot_mix_call, sizeof cur) &&
+        !code_rw(FOOT_MIX_CALL, (void *)foot_mix_orig, sizeof cur, 1)) L("foot mix: guard out");
 }
 
 // ---- the on-foot station wheel without headphones ----

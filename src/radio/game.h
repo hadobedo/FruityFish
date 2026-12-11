@@ -59,4 +59,6 @@ void  game_tune_diag(void);
 extern uint32_t g_donor;       // our station (asset name hash; radio.txt station_hash=, default The Vault)
 extern char g_skip[8];          // attach steps left out (radio.txt skip=): b l i m
 int   game_foot_radio(int on);       // the game's on-foot (headphones) radio on / off: 0 ok
+void  game_foot_mix(int on_foot, uint64_t speaker_station);   // skip the headphone mix for our on-foot playback
+void  game_foot_mix_restore(void);   // stock mix again (on stop)
 int   game_native(uint64_t fn, int argc, const uint64_t *args, uint64_t ret[3]);   // diagnostic (pedswap): 0 ok

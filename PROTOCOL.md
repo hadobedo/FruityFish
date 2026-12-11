@@ -99,6 +99,8 @@ command is accepted over UDP only.
 | sources page | `http://127.0.0.1:9114/` (loopback only): a card per source. `GET /src` = the `src` reply; `POST /toggle` (`id=`, `on=`); `POST /login` (Jellyfin `url=`, `user=`, `pass=`); `POST /plex/login` (`url=`, `token=`); `POST /plex/pin\|poll\|forget` = the `srcctl plex` replies; `POST /rescan`; `GET /status` = `wait` or the last sign-in's result. Opened in the PS5 browser by the phone app |
 | `vault_icon.bin` | the game's own wheel icon (64 KB BC7), saved the first time, restored on `stop` |
 
+Set `headphone_muffle=1` in `radio.txt` to keep the game's muffling while your music plays with in-game headphones equipped. The default is `0`.
+
 FruitBasket installs the ELF itself as `/data/fruitbasket/apps/fruityfish_radio/app.elf` (slug `fruityfish_radio`, kept from 0.1 so installs update in place, started once
 per game process). FruityMusic does not write to that folder.
 

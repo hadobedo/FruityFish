@@ -126,6 +126,26 @@ The rest:
     is its linear gain (`0x113825B`). The mixer
     multiplies mode-0 modifiers before converting their product to dB (`0x31DDEAE..0x31DDED3`, `0x31DE04D..0x31DE0F0`).
     Dividing out Media's modifier leaves the attenuation for the speaker service to apply on top of its volume settings.
+- **On-foot headphone mix** (`game_foot_mix`, PS5 code and live memory):
+  - The ped emitter update `0x978E40` posts the priority-10 OFF request when the item lookup at `0x978F47`
+    finds no `headphones` (`0xBCC9A791`). Its owner is stored at emitter `+0x3F4` (`0x9793B4`) and reset to −1 on
+    finding the item (`0x9794A0`). The game copies the winning power entry from `+0x2B8` to `+0x200`
+    (`0x1242831..0x124285A`, `0x12429B8..0x12429E7`), with its owner at `+0x208`, and sets the on byte at
+    `+0x3D7` (`0x124339E..0x12433B5`). Our priority-11 request can turn it on without the item.
+  - `0x979146` tests the on byte. `0x979660` calls `0x4914E20` to check the emitter belongs to the local player.
+    If both pass, the game starts scene `0xD6AF52A2` at `0x9796A0` (fallback `0xA1E0FC27` at `0x9796E5`) and
+    stores the handle at emitter `+0x3E8`. The scene hash is stored at handle `+0x3A4` by `0x3ECA7DB`. This
+    path checks power and the local player. The station request and `HeadphoneType` wheel gate do not set the scene.
+    The false branch goes to `0x979153`; `0x97970B` stops the scene and `0x979710` clears its handle.
+  - Live on PS5 with the headphones item and Vice City FM playing, emitter `+0x3E8` held scene `0xD6AF52A2`.
+    Its second primary patch (`scene+0xE8`) had live modifiers on `speech` (`0x09BBF7C4`, index 189) and `guns`
+    (`0xD326794E`, index 174). Their resolved low-pass cutoffs were 2,000 Hz and 600 Hz. The mixed category gain
+    is at `[0xE1548D0] + index * 0x70`, and its u16 low-pass cutoff is at +0x6A (`0x590170..0x5901AD`). To check
+    the category hash at +0xD4, use category pool `[0xE1698C8]`, base at pool +0x10 and stride at pool +0x28
+    (`0x16D95AA..0x16D95C5`). The local desktop `audio.rpf` dump has different patch contents for this scene.
+  - The hook replaces only the call at `0x979660`. For our forced power without the item, or our own station
+    playing through the speaker service, it takes that same stop branch. Emitter `+0x1C0` is the playing station
+    (`0x1243BC5` compares it with the requested station). Game stations with headphones equipped use the stock mix.
 - **Station +0x20..+0x38 = track objects** (data only): hdump1, station 0x10300a02d0 (= radio +0xF68): its track
   +0x20 = 0x11514c7090 owns two radio +0xA20 pairs. No code site found.
 - **The Vault = 0x914C61B6** (data): our station dump (st1) and the RageForge catalog.

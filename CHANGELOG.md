@@ -2,7 +2,8 @@
 
 ## 0.2.2
 
-- Your music gets quieter under dialogue when you listen on foot or through the controller speaker.
+- Dialogue and other game sounds stay clear while your music plays on foot.
+- Your music follows the game's radio fades when you listen on foot or through the controller speaker.
 
 ## 0.2.1
 
