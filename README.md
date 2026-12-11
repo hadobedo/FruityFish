@@ -1,5 +1,9 @@
 # FruityMusic
 
+<p align="center">
+  <img src="docs/readme/banner.jpg" alt="FruityMusic: Now Playing and Library on the GTA VI phone" width="100%">
+</p>
+
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support%20me-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/nicksworks)
 
 **Your music on the GTA VI radio** (jailbroken PS5): Jellyfin, Plex, or files on the console or a USB drive. It's its
@@ -20,6 +24,12 @@ library, the game's stations and a home screen widget.
 - Changes the game's own stations from the phone, too
 - Plays your music at the same loudness as the game's stations
 - Separate TV and controller volume, and optionally separate on-foot and vehicle volume
+
+<p align="center">
+  <img src="docs/readme/station.jpg" alt="A game station playing, changed from the phone" width="32%">
+  <img src="docs/readme/upnext.jpg" alt="Up Next" width="32%">
+  <img src="docs/readme/settings.jpg" alt="Settings: where the music plays, controller delay and volume" width="32%">
+</p>
 
 ## How to use
 
