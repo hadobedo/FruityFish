@@ -33,8 +33,10 @@ library, the game's stations and a home screen widget.
 
 The radio joins about a minute after the game starts (`attach_after=` in `/data/fruitymusic/radio.txt`).
 
-No FruitBasket? Send `fruitymusic.elf` (from [Releases](../../releases/latest)) to port 9021 each time you start the
-game. You get the radio without the phone app. To sign in, open `http://127.0.0.1:9114/` in the PS5 browser.
+Installing offline? Install [FruitBasket](https://github.com/hadobedo/FruitBasket) first, then send
+`install-fruitymusic.elf` and `install-fruitymusic-phone.elf` from [Releases](../../releases/latest) to port 9021,
+in that order. You only need to do this once; FruitBasket should start the radio with each game.
+For just the radio, skip the phone installer and sign in at `http://127.0.0.1:9114/` in the PS5 browser.
 
 Coming from FruityFish? Your settings carry over.
 
@@ -46,7 +48,12 @@ Needs the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk), and Python 
 git clone --recursive https://github.com/hadobedo/FruityMusic
 make              # the radio: fruitymusic.elf
 make -C phone     # the phone app
+make release      # release/install-fruitymusic.elf and release/install-fruitymusic-phone.elf
 ```
+
+Attach only those two installers to a release. Keep `radio.json`'s version and the version in
+[`phone/layout.py`](phone/layout.py) in step with the release tag. Radio launch settings live in
+[`radio.json`](radio.json); the phone app keeps its `fruityfish_radio` dependency.
 
 ## Credits
 

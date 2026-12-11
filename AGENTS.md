@@ -24,12 +24,12 @@ Game: GTA VI PPSA38500 v01.002.001. Game facts and their evidence: [NOTES.md](NO
 - `src/main.c`: player, queue, control protocol.
 - `phone/`: the phone app and home screen widget (a FruitBasket app: `layout.py`, `app.c`). Slug `fruityfish` (kept from 0.1).
 - `FruitBasket/`: submodule, the SDK the phone app builds against (`FRUITBASKET=<checkout>` to use another).
-- `.github/workflows/build.yml`: CI; a `v*` tag publishes `fruitymusic.elf`, `fruitymusic-phone.elf`, `app.json`,
-  `icon.bc7` as a release.
+- `.github/workflows/build.yml`: CI; a `v*` tag publishes only `install-fruitymusic.elf` and
+  `install-fruitymusic-phone.elf` as a release. `radio.json` supplies the radio package's launch metadata.
 
 ## Build
 
-`make` (`fruitymusic.elf`), `make release` (`release/fruitymusic.elf`), `make -C phone` (the phone app). SDK: `PS5_PAYLOAD_SDK` or
+`make` (`fruitymusic.elf`), `make release` (both installers in `release/`), `make -C phone` (the phone app). SDK: `PS5_PAYLOAD_SDK` or
 `~/.local/opt/ps5-payload-sdk`. The name is set once: `NAME` / `APP_NAME` in the Makefile (default in
 `src/config.h`).
 

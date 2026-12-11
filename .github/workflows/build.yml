@@ -1,5 +1,5 @@
-# Builds the radio payload (fruitymusic.elf) and the phone app (FruitBasket app) from source. On a v* tag it also
-# publishes them as a GitHub release, which FruitBasket repos mirror.
+# Builds radio and phone installers from source. On a v* tag it publishes only those installers,
+# which FruitBasket repos mirror.
 # While FruitBasket (the submodule) is private, set the FRUITBASKET_TOKEN secret to a token that can read it.
 # A release then asks FruitBasket-repo to pick it up (STORE_TOKEN: a token that can run its workflows); without the
 # secret the store still adds it within the hour.
@@ -32,16 +32,12 @@ jobs:
           unzip -q "$RUNNER_TEMP/sdk.zip" -d "$RUNNER_TEMP/sdk"
           cc=$(find "$RUNNER_TEMP/sdk" -path '*/bin/prospero-clang' | head -1)
           echo "PS5_PAYLOAD_SDK=$(dirname "$(dirname "$cc")")" >> "$GITHUB_ENV"
-      - name: Radio
-        run: make
-      - name: Phone app
-        run: make -C phone
+      - name: Installers
+        run: make release
       - name: Collect
         run: |
           mkdir out
-          cp fruitymusic.elf out/
-          cp phone/build/fruitymusic-phone.elf phone/build/app.json out/
-          [ ! -f phone/build/icon.bc7 ] || cp phone/build/icon.bc7 out/
+          cp release/install-fruitymusic.elf release/install-fruitymusic-phone.elf out/
       - uses: actions/upload-artifact@v4
         with:
           name: fruitymusic

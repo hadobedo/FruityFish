@@ -1,0 +1,11 @@
+{
+  "slug": "fruityfish_radio",
+  "name": "FruityMusic radio",
+  "version": "0.2",
+  "description": "Plays your Jellyfin, Plex or local music on the GTA VI radio",
+  "kind": "payload",
+  "start": "game",
+  "stop": "clean",
+  "running": "udp 9118",
+  "homepage": "https://github.com/hadobedo/FruityMusic"
+}
