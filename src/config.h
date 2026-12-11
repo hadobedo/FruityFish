@@ -7,7 +7,7 @@
 #endif
 #define APP_VERSION "0.2"
 
-// Console paths. FruitBasket installs the ELF to /data/fruitbasket/apps/fruitymusic_radio/. The data folder was
+// Console paths. FruitBasket installs the ELF to /data/fruitbasket/apps/fruityfish_radio/. The data folder was
 // /data/fruityfish in 0.1 and /data/gta6-fm before it: the first one found is moved here at start (OLD_DATA_DIRS).
 #define DATA_DIR      "/data/fruitymusic"
 #define OLD_DATA_DIRS { "/data/fruityfish", "/data/gta6-fm" }
@@ -16,7 +16,7 @@
 #define LOG_FILE      DATA_DIR "/radio.log"
 #define NOWPLAYING    DATA_DIR "/nowplaying.txt"
 #define CMD_FILE      DATA_DIR "/cmd.txt"        // one command, read and deleted every 0.5 s
-#define FB_STOP       "/data/fruitbasket/apps/fruitymusic_radio/stop"   // FruitBasket's uninstall: stop cleanly (as "stop")
+#define FB_STOP       "/data/fruitbasket/apps/fruityfish_radio/stop"   // FruitBasket's uninstall: stop cleanly (as "stop")
 #define ICON_BACKUP   DATA_DIR "/vault_icon.bin" // the game's own wheel icon (64 KB BC7), restored on stop
 #define LABEL_STATE   DATA_DIR "/label.txt"      // pid, text object, its own string pointer (restore after a crash)
 

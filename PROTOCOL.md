@@ -1,6 +1,6 @@
 # Control protocol
 
-The interface the FruityMusic phone app (`phone/app.c`, slug `fruitymusic`) uses. FruityMusic keeps it byte for byte
+The interface the FruityMusic phone app (`phone/app.c`, slug `fruityfish`) uses. FruityMusic keeps it byte for byte
 compatible with the GTA6-FM-jellyfin radio it replaces.
 
 ## Transport
@@ -94,7 +94,7 @@ command is accepted over UDP only.
 | sources page | `http://127.0.0.1:9114/` (loopback only): a card per source. `GET /src` = the `src` reply; `POST /toggle` (`id=`, `on=`); `POST /login` (Jellyfin `url=`, `user=`, `pass=`); `POST /plex/login` (`url=`, `token=`); `POST /plex/pin\|poll\|forget` = the `srcctl plex` replies; `POST /rescan`; `GET /status` = `wait` or the last sign-in's result. Opened in the PS5 browser by the phone app |
 | `vault_icon.bin` | the game's own wheel icon (64 KB BC7), saved the first time, restored on `stop` |
 
-FruitBasket installs the ELF itself as `/data/fruitbasket/apps/fruitymusic_radio/app.elf` (slug `fruitymusic_radio`, started once
+FruitBasket installs the ELF itself as `/data/fruitbasket/apps/fruityfish_radio/app.elf` (slug `fruityfish_radio`, kept from 0.1 so installs update in place, started once
 per game process). FruityMusic does not write to that folder.
 
 ## Cover art on the FruityMusic card

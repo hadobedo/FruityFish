@@ -144,14 +144,14 @@ def boxed(name, row):
     return panel('BOX_' + name, [rect('RECT_Cell', color=CELL, lp=FILL()), row], LP(h=pt(46) + 16))
 
 ICON = os.environ.get('FF_ICON') or os.path.join(HERE, 'icon.png')
-app = App(name='FruityMusic', slug='fruitymusic', glyph='NOTIFICATION_HEADPHONES', icon=ICON, card=True, card_art=ART, card_controls=True,
+app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES', icon=ICON, card=True, card_art=ART, card_controls=True,
           title=' ', header_style='WIDGET_HEADER_TEXT', header_color=INK, header_bg=CELL, background=lambda n: BG if n == NOW else BG,
           header_items=nav_items, footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
           about=ABOUT, credits=CREDITS, credits_color=GRAY, no_credits=(NOW,),
           parents=PARENTS, version='0.2',
           changes='FruityMusic: Plex and local files besides Jellyfin; albums and artists; a new look',
           requires=[('FruityMusic radio', 'github.com/hadobedo/FruityFish')],   # (+ FruitBasket 0.2.0: the build adds it)
-          depends=['fruitymusic_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityFish)
+          depends=['fruityfish_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityFish). Slugs kept from 0.1: installs update in place
           description='Your music on the radio: Jellyfin, Plex, files on the console or a USB drive')
 
 @app.variant
