@@ -221,6 +221,10 @@ static void *thread(void *arg) {
         }
         int mode = foot ? 1 : car ? 2 : 0;
         int route = foot ? atomic_load(&g_out) : car ? SPK_PAD : 0;
+        // the controller stays connected while it's meant to play here (silence in between): closing its port makes
+        // the controller's own "speaker off / on" click and buzz, each time the radio went off / on or you got in / out
+        int hold = !route && want && g_fd >= 0 && g_svc >= 6 && g_route > 0 && (g_route & SPK_PAD);
+        if (hold) route = SPK_PAD;
         if (mode != last_mode) {
             L("spk: %s", mode == 1 ? "on foot: playing through the speaker service" : mode == 2 ? (ours ? "in the car: copy to the controller" : veh ? "in the car: copy of the game station to the controller" : "on foot: copy of the game station to the controller") : "game radio only");
             last_mode = mode; primed = 0; atomic_store(&g_mode_now, mode);
@@ -274,6 +278,19 @@ static void *thread(void *arg) {
         int sync = atomic_load(&g_sync);
         if (car) { int d = atomic_load(&g_carlead) + (ours ? atomic_load(&g_ourlead) : 0) - sync - (COPY_PRIME - 1536) / 48; sync = d < 0 ? 0 : d > 500 ? -500 : -d; }   // account for the buffer in the user's delay
         if (sync != g_sent_sync) { if (msg(SPK_SYNC, (uint32_t)(int32_t)sync, NULL)) { drop(); continue; } g_sent_sync = sync; }
+        if (hold || pt_game_paused()) {   // nothing to play, the controller kept on: ~20 ms of silence queued (the service
+            if (now - stall_q >= 0.01) {   // lets go of its ports after 3 s of running dry)
+                stall_q = now; uint32_t lv = 0;
+                if (buffer_level(&lv)) { drop(); continue; }
+                if (lv < 960 && (g_route & SPK_PAD)) {
+                    static int16_t z[480 * 2];
+                    if (g_live && fade_tail()) { drop(); continue; }   // (what played last ends with the ramp first)
+                    if (msg(SPK_PCM, sizeof z, z)) { drop(); continue; }
+                    g_lastf[0] = g_lastf[1] = 0; g_live = 0; g_fin = 0; last_msg = now;
+                }
+            }
+            if (hold) { usleep(5000); continue; }
+        }
         int gz = pt_game_paused();                     // the pause menu: stop now (drop the service's ~1 s), hold our
         if (gz != g_gz) { g_gz = gz; if (gz && (soft_stop(0) || msg(SPK_FLUSH, 0, NULL))) { drop(); continue; } }   // queue: the song resumes
         if (gz) { primed = 0; usleep(20000); continue; }                      // where it stopped
