@@ -5,7 +5,7 @@
 - **The radio can now update while you play!** Needs [FruitBasket 0.2.1](https://github.com/hadobedo/FruitBasket/releases/tag/v0.2.1).
 - Game stations play on the controller on foot again (they stayed silent while your own music was paused).
 - On a game station, Prev / Next show plain arrows, since they change the station rather than skip a song.
-- For offline installs, get the radio and phone app installers from [Releases](https://github.com/hadobedo/FruityMusic/releases/latest). Install [FruitBasket](https://github.com/hadobedo/FruitBasket) first.
+- Installing offline is now one file: send `install-fruitymusic.elf` from [Releases](https://github.com/hadobedo/FruityMusic/releases/latest). Install [FruitBasket](https://github.com/hadobedo/FruitBasket) first.
 
 ## 0.2
 

@@ -1,4 +1,4 @@
-# Builds radio and phone installers from source. On a v* tag it publishes only those installers,
+# Builds the installer (phone app + radio) from source. On a v* tag it publishes only that installer,
 # which FruitBasket repos mirror.
 # While FruitBasket (the submodule) is private, set the FRUITBASKET_TOKEN secret to a token that can read it.
 # A release then asks FruitBasket-repo to pick it up (STORE_TOKEN: a token that can run its workflows); without the
@@ -37,7 +37,7 @@ jobs:
       - name: Collect
         run: |
           mkdir out
-          cp release/install-fruitymusic.elf release/install-fruitymusic-phone.elf out/
+          cp release/install-fruitymusic.elf out/
       - uses: actions/upload-artifact@v4
         with:
           name: fruitymusic

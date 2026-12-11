@@ -179,7 +179,7 @@ app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES'
           header_items=nav_items, footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
           about=ABOUT, credits=CREDITS, credits_color=GRAY, no_credits=(NOW,),
           parents=PARENTS, version='0.2.1',
-          changes='Install the phone app offline from Releases.',
+          changes='The radio now updates while you play (FruitBasket 0.2.1), and installing offline is one file',
           requires=[('FruityMusic radio', 'github.com/hadobedo/FruityMusic')],   # (+ FruitBasket 0.2.0: the build adds it)
           depends=['fruityfish_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityMusic). Slugs kept from 0.1: installs update in place
           description='Your music on the radio: Jellyfin, Plex, files on the console or a USB drive')

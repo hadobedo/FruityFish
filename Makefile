@@ -1,4 +1,4 @@
-# FruityMusic - PS5 payload. `make` -> fruitymusic.elf, `make release` -> two installers in release/.
+# FruityMusic - PS5 payload. `make` -> fruitymusic.elf, `make release` -> release/install-fruitymusic.elf (the phone app and the radio in one installer).
 # The two names below are the only place the product name lives (APP_NAME reaches the code as -DAPP_NAME).
 NAME     ?= fruitymusic
 APP_NAME ?= FruityMusic
@@ -43,13 +43,9 @@ $(SPK_ELF): src/spk/service.c src/spk/proto.h Makefile
 	$(CC) $(CFLAGS) -o $@ src/spk/service.c -lSceAudioOut -lSceUserService
 
 release: $(OUT)
-	$(MAKE) -C phone release
+	$(MAKE) -C phone release INCLUDE_ELF=$(abspath $(OUT)) INCLUDE_JSON=$(abspath radio.json)
 	mkdir -p release
-	cp build/install-$(NAME).elf phone/build/install-fruitymusic-phone.elf release/
+	cp phone/build/install-fruitymusic-phone.elf release/install-$(NAME).elf
 
 clean:
 	rm -rf $(OUT) release build
-
-PAYLOAD_ELF := $(OUT)
-PAYLOAD_JSON := radio.json
-include $(FRUITBASKET)/sdk/payload.mk
