@@ -20,6 +20,7 @@ import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.environ.get('FRUITBASKET') or os.path.join(HERE, '../FruitBasket'), 'sdk/layout'))   # the SDK
 from phonekit import App
+import phonekit.app as phonekit_app
 from phonekit.app import text_w
 from phonekit.ui import *
 import phonekit.ui as ui
@@ -177,8 +178,8 @@ app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES'
           title=' ', header_style='WIDGET_HEADER_TEXT', header_color=INK, header_bg=CELL, background=lambda n: BG if n == NOW else BG,
           header_items=nav_items, footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
           about=ABOUT, credits=CREDITS, credits_color=GRAY, no_credits=(NOW,),
-          parents=PARENTS, version='0.2',
-          changes='FruityMusic: Plex and local files besides Jellyfin; albums and artists; a new look',
+          parents=PARENTS, version='0.2.1',
+          changes='Install the phone app offline from Releases.',
           requires=[('FruityMusic radio', 'github.com/hadobedo/FruityMusic')],   # (+ FruitBasket 0.2.0: the build adds it)
           depends=['fruityfish_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityMusic). Slugs kept from 0.1: installs update in place
           description='Your music on the radio: Jellyfin, Plex, files on the console or a USB drive')
@@ -388,4 +389,5 @@ def sources():
                                             'folder on a USB drive. PS button to come back.')], LP(), padding=0)
 
 if __name__ == '__main__':
+    phonekit_app.FB_VERSION = '0.2.0'  # app.json's minimum, independent of the SDK used to build
     app.main()

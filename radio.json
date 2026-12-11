@@ -1,11 +1,13 @@
 {
   "slug": "fruityfish_radio",
   "name": "FruityMusic radio",
-  "version": "0.2",
+  "version": "0.2.1",
   "description": "Plays your Jellyfin, Plex or local music on the GTA VI radio",
+  "changes": "The radio can now update while you play with FruitBasket 0.2.1.",
   "kind": "payload",
   "start": "game",
   "stop": "clean",
   "running": "udp 9118",
+  "update": "live",
   "homepage": "https://github.com/hadobedo/FruityMusic"
 }
