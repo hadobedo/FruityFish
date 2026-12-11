@@ -31,7 +31,7 @@ static int16_t g_ring[RCAP * 2];
 static long g_rd, g_wr;                // frames, monotonic; under g_m
 static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_room = PTHREAD_COND_INITIALIZER, g_data = PTHREAD_COND_INITIALIZER;
-static atomic_int g_route, g_quit, g_vol = 32768, g_sync;   // g_sync: ms, see SPK_SYNC
+static atomic_int g_route, g_quit, g_vol = 32768, g_padvol = -1, g_sync;   // g_sync: ms, see SPK_SYNC
 
 #define LOG(...) klog_printf("fruityfish-spk: " __VA_ARGS__)
 
@@ -53,7 +53,7 @@ static void set_ports(int mask) {
 // underrun); sceAudioOutOutput blocks until the port's previous grain has played, so it is the clock. Back to
 // waiting when the route is cleared or after 3 s of underrun.
 static void *audio(void *arg) {
-    int playing = 0, idle = 0, vol = -1;
+    int playing = 0, idle = 0, vol = -1, padv = -1;
     long grains = 0, under = 0; int rtv = 0, rpad = 0; uint64_t t_out = 0, t_stat = now_us();
     static int16_t st[GRAIN * 2], mono[GRAIN];
     // Bluetooth compensation: with both outputs, one of them plays from a delay line D frames behind the other
@@ -83,13 +83,14 @@ static void *audio(void *arg) {
         pthread_mutex_unlock(&g_m);
         if (n < GRAIN) { memset(st + 2 * n, 0, (size_t)(GRAIN - n) * 4); under++; idle++; } else idle = 0;
         if (!route || idle > 3 * 48000 / GRAIN) { set_ports(0); playing = 0; idle = 0; continue; }
-        if (route != g_open) { set_ports(route); vol = -1; }
-        int v = atomic_load(&g_vol);
-        if (v != vol) {
-            int vv[8] = { v, v, v, v, v, v, v, v };
+        if (route != g_open) { set_ports(route); vol = padv = -1; }
+        int v = atomic_load(&g_vol), pv = atomic_load(&g_padvol);
+        if (pv < 0) pv = v;
+        if (v != vol || pv != padv) {
+            int vv[8] = { v, v, v, v, v, v, v, v }, pp[8] = { pv, pv, pv, pv, pv, pv, pv, pv };
             if (g_tv >= 0) sceAudioOutSetVolume(g_tv, 3, vv);
-            if (g_pad >= 0) sceAudioOutSetVolume(g_pad, 1, vv);
-            vol = v;
+            if (g_pad >= 0) sceAudioOutSetVolume(g_pad, 1, pp);
+            vol = v; padv = pv;
         }
         int sync = atomic_load(&g_sync);
         if (sync != dsync) { memset(dl, 0, sizeof dl); dpos = 0; dsync = sync; LOG("sync %d ms\n", sync); }
@@ -154,6 +155,7 @@ static void *client(void *arg) {
         else if (h.type == SPK_STAT) { pthread_mutex_lock(&g_m); uint32_t v = (uint32_t)(g_wr - g_rd); pthread_mutex_unlock(&g_m); send(c, &v, 4, 0); }
         else if (h.type == SPK_ROUTE) { atomic_store(&g_route, (int)(h.len & 3)); LOG("route %u\n", h.len & 3); }
         else if (h.type == SPK_VOL) atomic_store(&g_vol, (int)(h.len > 32768 ? 32768 : h.len));
+        else if (h.type == SPK_PADVOL) atomic_store(&g_padvol, (int)(h.len > 32768 ? 32768 : h.len));
         else if (h.type == SPK_SYNC) atomic_store(&g_sync, (int)(int32_t)h.len);
         else if (h.type == SPK_FLUSH) { pthread_mutex_lock(&g_m); g_rd = g_wr; pthread_cond_broadcast(&g_room); pthread_mutex_unlock(&g_m); }
         else if (h.type == SPK_QUIT) { LOG("quit\n"); atomic_store(&g_quit, 1); shutdown(g_listen, SHUT_RDWR); break; }

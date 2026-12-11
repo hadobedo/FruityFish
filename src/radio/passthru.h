@@ -32,4 +32,8 @@ int  pt_game_paused(void);                                     // 1 while the ga
 int  pt_game_car(void);                                        // 1 while the car plays one of the game's stations (stereo):
                                                                // with the tee on, its PCM is copied (read only)
 void pt_pcap(void);   // diagnostics: 10 s of the tee, master alone and mixed
+void pt_gain(int q15);   // our PCM scaled (Q15, 32768 = as decoded) before the game gets it
+void pt_levels(void);    // logs our / the game stations' RMS and peak since the last call
+void pt_autolevel(int on);   // our music levelled to the game stations' loudness (default on)
+double pt_autolevel_db(void);
 #endif

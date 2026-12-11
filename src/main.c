@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,15 +70,39 @@ static char g_srcs[64] = "jellyfin,plex,local";   // radio.txt sources=: the ena
 static int g_pocket;   // the phone shows the game station the car plays (pocket radio)
 static int g_foot = 1, g_foot_out = SPK_TV, g_pad_car, g_foot_vol = 60, g_sync_ms, g_car_lead = -30, g_our_lead = 0;   // the speaker service (spk/)
 // car_lead_ms / our_lead_ms: measured by ear in the car (controller vs the car radio): all stations / ours on top
-// Its volume follows VI-Patch's Radio Volume row (0..10, /data/vi-patch/radiovol.txt) when VI-Patch is there; foot_volume
-// is a trim on top (60: the game's radio plays our PCM quieter than full scale, so 10 here sounds like the car radio).
+// Its volume follows the game's Media level (Settings > Audio: the radio everywhere) times Overall; foot_volume is a
+// trim on top (60: the game's radio plays our PCM quieter than full scale, so 10 here sounds like the car radio).
+// Without the game's levels (not attached yet): VI-Patch's Radio Volume row (/data/vi-patch/radiovol.txt), if any.
+static int g_game_ok;           // (attached to the game: below)
 static int g_radiovol = -1;   // VI-Patch's row, -1 = no file
-static int spk_volume(void) { return g_radiovol < 0 ? g_foot_vol : g_foot_vol * g_radiovol / 10; }
+static int g_media = -1, g_overall = -1;   // the game's levels, -1 = unknown
+// split_volume=1: one Media level on foot (media_foot) and one in a vehicle (media_car), put into the game's Media
+// setting whenever you get in / out; a change of Media made in the pause menu is kept as the level of where you are
+static int g_split, g_lvl_foot = -1, g_lvl_car = -1, g_lvl_want = -1;
+static int g_pad_vol = 10;   // pad_volume 0..10: the controller's own level, in place of the game's Overall (the TV's)
+static double g_our_gain_db;   // our_gain_db: our music into the game's radio, in dB (<= 0; diagnostics: "level:" lines)
+static void apply_gain(void) { pt_gain((int)(32768.0 * pow(10.0, g_our_gain_db / 20.0))); }
+static int spk_volume(void) {
+    if (g_media >= 0) return g_foot_vol * g_media * g_overall / 100;
+    return g_radiovol < 0 ? g_foot_vol : g_foot_vol * g_radiovol / 10;
+}
+static int pad_volume(void) {   // the controller's port: the same as the TV's with the controller level for Overall
+    if (g_media >= 0) return g_foot_vol * g_media * g_pad_vol / 100;
+    return spk_volume() * g_pad_vol / 10;
+}
 static void read_radiovol(void) {
     FILE *f = fopen("/data/vi-patch/radiovol.txt", "r"); int v = -1;
     if (f) { if (fscanf(f, "%d", &v) != 1) v = -1; fclose(f); }
     if (v > 10) v = 10; if (v < -1) v = -1;
     if (v != g_radiovol) { g_radiovol = v; if (v >= 0) L("speaker: VI-Patch radio volume %d / 10", v); }
+}
+static int read_media(void) {   // 1: changed
+    int m = -1, o = -1;
+    if (!g_game_ok || game_media(&m, &o)) m = o = -1;
+    if (m == g_media && o == g_overall) return 0;
+    g_media = m; g_overall = o;
+    if (m >= 0) L("volume: the game's Media %d / 10, Overall %d / 10", m, o);
+    return 1;
 }
 static int out_of(const char *v) { return !strncmp(v, "both", 4) ? SPK_TV | SPK_PAD : !strncmp(v, "pad", 3) ? SPK_PAD : SPK_TV; }
 static const char *out_name(int o) { return o == (SPK_TV | SPK_PAD) ? "both" : o == SPK_PAD ? "pad" : "tv"; }
@@ -109,6 +134,7 @@ static void load_settings(void) {
         else if (!strncmp(l, "track_notify=", 13)) g_track_notify = atoi(l + 13) != 0;
         else if (!strncmp(l, "attach_after=", 13)) g_attach_after = atoi(l + 13);
         else if (!strncmp(l, "sources=", 8)) { snprintf(g_srcs, sizeof g_srcs, "%s", l + 8); g_srcs[strcspn(g_srcs, " \r\n")] = 0; }
+        else if (!strncmp(l, "station_hash=", 13)) { uint32_t h = (uint32_t)strtoul(l + 13, NULL, 16); if (h) g_donor = h; }
         else if (!strncmp(l, "skip=", 5)) { snprintf(g_skip, sizeof g_skip, "%.7s", l + 5); g_skip[strcspn(g_skip, "\r\n")] = 0; }
         else if (!strncmp(l, "station=", 8)) g_station_mode = strncmp(l + 8, "tuned", 5) != 0;
         else if (!strncmp(l, "foot=", 5)) g_foot = atoi(l + 5) != 0;
@@ -118,6 +144,12 @@ static void load_settings(void) {
         else if (!strncmp(l, "sync_ms=", 8)) g_sync_ms = atoi(l + 8);
         else if (!strncmp(l, "car_lead_ms=", 12)) g_car_lead = atoi(l + 12);
         else if (!strncmp(l, "our_lead_ms=", 12)) g_our_lead = atoi(l + 12);
+        else if (!strncmp(l, "auto_level=", 11)) pt_autolevel(atoi(l + 11) != 0);
+        else if (!strncmp(l, "our_gain_db=", 12)) { g_our_gain_db = atof(l + 12); if (g_our_gain_db > 0) g_our_gain_db = 0; if (g_our_gain_db < -30) g_our_gain_db = -30; }
+        else if (!strncmp(l, "split_volume=", 13)) g_split = atoi(l + 13) != 0;
+        else if (!strncmp(l, "media_foot=", 11)) { g_lvl_foot = atoi(l + 11); if (g_lvl_foot > 10) g_lvl_foot = 10; if (g_lvl_foot < -1) g_lvl_foot = -1; }
+        else if (!strncmp(l, "media_car=", 10)) { g_lvl_car = atoi(l + 10); if (g_lvl_car > 10) g_lvl_car = 10; if (g_lvl_car < -1) g_lvl_car = -1; }
+        else if (!strncmp(l, "pad_volume=", 11)) { g_pad_vol = atoi(l + 11); if (g_pad_vol < 0) g_pad_vol = 0; if (g_pad_vol > 10) g_pad_vol = 10; }
         else if (!strncmp(l, "foot_volume=", 12)) { g_foot_vol = atoi(l + 12); if (g_foot_vol < 0) g_foot_vol = 0; if (g_foot_vol > 100) g_foot_vol = 100; }
     }
     if (has_pocket) g_foot = g_pocket;   // one switch (pocket radio): the newer key wins
@@ -137,7 +169,28 @@ static void save_setting(const char *key, const char *val) {   // rewrites the k
     if ((f = fopen(CFG_RADIO, "w"))) { fwrite(buf, 1, n, f); fclose(f); }
 }
 static void save_shuffle(void) { save_setting("shuffle", g_shuffle ? "1" : "0"); }
-static void apply_spk(void) { spk_set(g_foot, g_foot_out, g_pad_car, spk_volume(), g_sync_ms); spk_carlead(g_car_lead); spk_ourlead(g_our_lead); }
+static void save_level(int car) { char v[8]; snprintf(v, sizeof v, "%d", car ? g_lvl_car : g_lvl_foot); save_setting(car ? "media_car" : "media_foot", v); }
+static void apply_spk(void);
+static void split_tick(int v) {   // every 50 ms (v: in a vehicle): the level of where you are into the game's Media
+    static int last_v = -1;
+    if (!g_split || !g_game_ok || g_media < 0) { last_v = -1; return; }
+    int *cur = v ? &g_lvl_car : &g_lvl_foot;
+    if (v != last_v) {
+        last_v = v;
+        if (*cur < 0) { *cur = g_media; save_level(v); }
+        g_lvl_want = *cur;
+    }
+    if (g_lvl_want >= 0) {
+        if (g_media == g_lvl_want) { g_lvl_want = -1; return; }
+        static double try_t; double t = now_s();
+        if (t - try_t < 0.2 || pt_game_paused()) return;   // (not under the pause menu's own slider)
+        try_t = t;
+        if (!game_media_set(g_lvl_want)) { L("volume: %s level %d", v ? "vehicle" : "on-foot", g_lvl_want); if (read_media()) apply_spk(); }
+        return;
+    }
+    if (g_media != *cur) { *cur = g_media; save_level(v); L("volume: the %s level is now %d (Media changed in the game)", v ? "vehicle" : "on-foot", g_media); }
+}
+static void apply_spk(void) { spk_padvol(pad_volume()); spk_set(g_foot, g_foot_out, g_pad_car, spk_volume(), g_sync_ms); spk_carlead(g_car_lead); spk_ourlead(g_our_lead); }
 
 // ---------------- the library ----------------
 // A track: its source and the source's key, plus what the lists and the wheel show. One allocation per track (strs).
@@ -329,7 +382,8 @@ static int reload_library(const source *login_src, const char *login) {
 // ---------------- player state ----------------
 static long long g_outf;            // frames handed to the radio for this track
 static long g_lastq;                // frames still queued at the last check
-static int g_user_pause, g_paused, g_active, g_game_ok;
+static int g_user_pause, g_paused, g_active;
+static double g_follow_t;
 static int g_heard = 1;              // the queue drains: someone plays it (else: another station, radio off, the pause menu)
 static const char *state_str(void) { return g_paused ? "paused" : g_heard ? "playing" : "idle"; }
 static char g_title[330], g_artist[160], g_song[200];   // now playing: "Artist - Title", and the two parts
@@ -373,11 +427,24 @@ static void write_nowplaying(const char *s) {
     FILE *f = fopen(NOWPLAYING, "w");
     if (f) { fprintf(f, "%.30s", s); fclose(f); }
 }
+// Paused on foot: the on-foot radio goes off too (else the station's own audio, or a game station, plays on); resumed:
+// on again with its station. g_pause_off: we turned it off (only then is it turned on again).
+static int g_pause_off;
+static int g_pause_hand;   // paused with Pause (not the paused start): only then does the on-foot radio go / stay off
+// Stop (a game station: Now Playing / the widget show Stop for it): the radio of where you are off, the station kept to
+// show ("S <name>" from gs) and for Play. Cleared when a radio plays again (Play, the wheel, getting in a running car).
+static uint64_t g_rstop; static char g_rstop_name[64];
+static void pause_foot(int pause) {
+    if (!g_game_ok || pt_in_vehicle()) return;
+    if (pause && pt_radio_on()) { if (!game_foot_radio(0)) { g_pause_off = 1; L("paused: the on-foot radio off"); } }
+    else if (!pause && g_pause_off) { g_pause_off = 0; if (!game_foot_radio(1)) L("playing: the on-foot radio on again"); }
+}
 static void apply_pause(void) {
     int eff = g_user_pause;
     if (eff == g_paused) return;
     g_paused = eff;
-    pt_pause(eff);                  // paused: the station's own audio plays
+    pt_pause(eff);                  // paused: the station's own audio plays (in a vehicle; on foot the radio goes off)
+    if (g_pause_hand || !eff) pause_foot(eff);
     L("%s", eff ? "paused" : "playing");
     if (!eff && g_title[0]) write_nowplaying(g_title);
 }
@@ -388,11 +455,85 @@ static double g_cmd_t;
 
 static void src_set(const source *x, int on);
 static const char *src_result(const source *x);
+// Next / previous while a game station plays (radio on, tuned away from ours): step along the wheel instead of
+// skipping our track. 1 = tuned, 0 = not on a game station (skip tracks as usual).
+static int g_st_target = -1; static double g_st_due, g_st_t;   // the station pill: target, when to tune, last press
+static int st_pending(double t) { return g_st_target >= 0 && (g_st_due || t - g_st_t < 3.0); }   // (3 s for the game to settle)
+static int station_step(int d) {
+    if (!g_game_ok || !g_station || !pt_radio_on()) return 0;
+    uint64_t tn = game_tuned();
+    if (!tn || tn == g_station) return 0;
+    static char nm[1400]; int cur, n = game_stations(nm, sizeof nm, &cur);
+    if (n < 2 || cur < 0) return 0;
+    int k = (cur + d + n) % n, r = game_tune(k, 1);
+    L("%s station: wheel %d -> %d (%s)", d > 0 ? "next" : "previous", cur, k, r ? "failed" : "ok");
+    return !r;
+}
 static int do_cmd(const char *c) {
+    // Pause / Play meant for what you hear: a game station is stopped / started again, not our (unheard) music. The
+    // phone sends pause while its screen still shows ours (a station picked a moment before: its gs not seen yet)
+    if (!strcmp(c, "pause") && g_game_ok && pt_radio_on()) { uint64_t tn = game_tuned(); if (tn && tn != g_station) { L("pause on a game station: stop it"); c = "radiostop"; } }
+    if (!strcmp(c, "resume") && g_rstop) { L("play on a stopped game station: on again"); c = "radioplay"; }
     if (!strncmp(c, "mode", 4)) {   // accepted for compatibility: the radio plays only where the game's radio does
         const char *m = c + 4; while (*m == ' ') m++;
         g_mode_car = strncmp(m, "always", 6) != 0;
         L("mode %s (no effect)", g_mode_car ? "car" : "always");
+        return C_NONE;
+    }
+    if (!strncmp(c, "split", 5)) {   // "split on|off": separate on-foot / vehicle levels (both start at the current Media)
+        g_split = strstr(c + 5, "on") != NULL || strchr(c + 5, '1') != NULL;
+        save_setting("split_volume", g_split ? "1" : "0");
+        if (g_split && g_media >= 0) { g_lvl_foot = g_lvl_car = g_media; save_level(0); save_level(1); }
+        L("volume: separate on-foot / vehicle levels %s", g_split ? "on" : "off");
+        return C_NONE;
+    }
+    if (!strncmp(c, "mediafoot ", 10) || !strncmp(c, "mediacar ", 9)) {   // "mediafoot|mediacar <0..10>": that level
+        int car = c[5] == 'c', v = atoi(c + (car ? 9 : 10));
+        if (v < 0) v = 0; if (v > 10) v = 10;
+        *(car ? &g_lvl_car : &g_lvl_foot) = v; save_level(car);
+        if (g_game_ok && (pt_in_vehicle() != 0) == car) g_lvl_want = v;   // where you are: into the game's Media now
+        L("volume: %s level %d", car ? "vehicle" : "on-foot", v);
+        return C_NONE;
+    }
+    if (!strcmp(c, "radiostop") || !strcmp(c, "radioplay")) {   // a game station: off / on again
+        int play = c[5] == 'p', v = g_game_ok ? pt_in_vehicle() : 0, r = -9;
+        if (g_game_ok && !play) {
+            uint64_t tn = game_tuned();
+            if (tn && pt_radio_on()) {
+                r = v ? game_car_power(0) : game_foot_radio(0);
+                if (v && !r) game_foot_radio(0);   // (the on-foot radio, pre-tuned, would come on when you get out)
+                if (!r) { g_rstop = tn; if (game_station_name(tn, g_rstop_name, sizeof g_rstop_name)) snprintf(g_rstop_name, sizeof g_rstop_name, "Radio"); }
+            } else r = -2;
+        } else if (g_game_ok && g_rstop) { r = game_follow(g_rstop, v); if (!r) g_rstop = 0; }
+        L("%s: %s (%d)", c, v ? "in a vehicle" : "on foot", r);
+        return C_NONE;
+    }
+    if (!strncmp(c, "autolevel", 9)) {   // "autolevel on|off": our music levelled to the game stations' loudness
+        int on = strstr(c, "off") == NULL; pt_autolevel(on); save_setting("auto_level", on ? "1" : "0");
+        L("volume: auto level %s", on ? "on" : "off"); return C_NONE;
+    }
+    if (!strncmp(c, "ourgain ", 8)) {   // "ourgain <dB>": our music into the game's radio (-30..0)
+        g_our_gain_db = atof(c + 8); if (g_our_gain_db > 0) g_our_gain_db = 0; if (g_our_gain_db < -30) g_our_gain_db = -30;
+        char v[16]; snprintf(v, sizeof v, "%.1f", g_our_gain_db); save_setting("our_gain_db", v); apply_gain();
+        L("volume: our music %.1f dB into the game's radio", g_our_gain_db);
+        return C_NONE;
+    }
+    if (!strncmp(c, "padvol ", 7)) {   // "padvol <0..10>": the controller's own level (the TV's is the game's Overall)
+        char v[8]; g_pad_vol = atoi(c + 7); if (g_pad_vol < 0) g_pad_vol = 0; if (g_pad_vol > 10) g_pad_vol = 10;
+        snprintf(v, sizeof v, "%d", g_pad_vol); save_setting("pad_volume", v); apply_spk();
+        L("volume: controller level %d (service v%d%s)", g_pad_vol, spk_version(), spk_version() >= 7 ? "" : ": applies once v7 is loaded, with no game running");
+        return C_NONE;
+    }
+    if (!strncmp(c, "overall ", 8)) {   // "overall <0..10>": the game's Overall level (master: the TV and the controller)
+        int v = atoi(c + 8), r = !g_game_ok ? -9 : pt_game_paused() ? -8 : game_overall_set(v);
+        L("volume: Overall %d (%s)", v, r ? "not set" : "set");
+        if (!r && read_media()) apply_spk();
+        return C_NONE;
+    }
+    if (!strncmp(c, "media ", 6)) {   // "media <0..10>": the game's Media level (the radio everywhere, the TV)
+        int v = atoi(c + 6), r = !g_game_ok ? -9 : pt_game_paused() ? -8 : game_media_set(v);   // (not under the pause menu's own)
+        L("volume: Media %d (%s)", v, r ? "not set" : "set");
+        if (!r && read_media()) apply_spk();
         return C_NONE;
     }
     if (!strncmp(c, "shuffle", 7)) { toggle_shuffle(); return C_NONE; }
@@ -484,8 +625,8 @@ static int do_cmd(const char *c) {
         }
         return C_NONE;
     }
-    if (!strncmp(c, "next", 4)) return C_NEXT;
-    if (!strncmp(c, "prev", 4)) return C_PREV;
+    if (!strncmp(c, "next", 4)) return station_step(1) ? C_NONE : C_NEXT;
+    if (!strncmp(c, "prev", 4)) return station_step(-1) ? C_NONE : C_PREV;
     if (!strncmp(c, "stop", 4)) return C_STOP;
     if (!strncmp(c, "streams", 7)) { pt_dump(); return C_NONE; }
     if (!strncmp(c, "pocket", 6)) { const char *a = c + 6; while (*a == ' ') a++;
@@ -497,10 +638,12 @@ static int do_cmd(const char *c) {
     if (!strncmp(c, "pcap", 4)) { pt_pcap(); return C_NONE; }
     if (!strncmp(c, "capture", 7)) { spk_capture(); return C_NONE; }
     if (!strncmp(c, "voices", 6)) { pt_watch(atoi(c + 6) > 0 ? atoi(c + 6) : 60); return C_NONE; }
+    if (!strncmp(c, "iconstat", 8)) { if (g_game_ok) game_icon_stat(); return C_NONE; }
+    if (!strncmp(c, "iconload", 8)) { if (g_game_ok) { int r = game_icon_load(); L("icons: load %d", r); } return C_NONE; }
     if (!strncmp(c, "tunediag", 8)) { if (g_game_ok) game_tune_diag(); return C_NONE; }
     if (!strncmp(c, "trackinfo", 9)) { if (g_game_ok) game_track_diag(); return C_NONE; }
-    if (!strncmp(c, "pause", 5)) { g_user_pause = 1; apply_pause(); notify("%s paused", APP_NAME); }
-    else if (!strncmp(c, "resume", 6)) { g_user_pause = 0; apply_pause(); notify("%s playing", APP_NAME); }
+    if (!strncmp(c, "pause", 5)) { g_user_pause = 1; g_pause_hand = 1; apply_pause(); notify("%s paused", APP_NAME); }
+    else if (!strncmp(c, "resume", 6)) { g_user_pause = 0; g_pause_hand = 0; apply_pause(); notify("%s playing", APP_NAME); }
     else if (!strncmp(c, "vol", 3)) { g_volume = atoi(c + 3); L("volume %d (stored; the game's radio volume applies)", g_volume); }
     return C_NONE;
 }
@@ -535,7 +678,7 @@ static int list_reply(const char *c, char *a, size_t an) {
             } else if (alb) {
                 const struct track *t = &g_t[g_at[g_alb[x].start + k]];
                 if (t->no) snprintf(l2, sizeof l2, "%d \xc2\xb7 %.60s", t->no, t_artist(t)); else snprintf(l2, sizeof l2, "%.60s", t_artist(t));
-                m += snprintf(a + m, an - (size_t)m, "\nt%d %d\t%.60s\t%s", k, g_at[g_alb[x].start + k], t->title, l2);
+                m += snprintf(a + m, an - (size_t)m, "\nt%d %d %d\t%.60s\t%s", k, g_at[g_alb[x].start + k], t->secs > 0 ? t->secs : 0, t->title, l2);
             } else {
                 int ai = byart ? g_ar[g_art[x].start + k] : k;
                 const struct track *t = &g_t[g_at[g_alb[ai].start]];
@@ -554,7 +697,7 @@ static int list_reply(const char *c, char *a, size_t an) {
         int isq = up && k < g_nq, idx = isq ? g_q[k] : up ? g_ord[(g_pos + 1 + (k - g_nq)) % g_nt] : k;
         char t[64];
         snprintf(t, sizeof t, "%s", label_of(idx));
-        m += snprintf(a + m, an - (size_t)m, "\n%c%d\t%s", isq ? 'q' : 'o', isq ? k : idx, t);
+        m += snprintf(a + m, an - (size_t)m, "\n%c%d %d\t%s", isq ? 'q' : 'o', isq ? k : idx, g_t[idx].secs > 0 ? g_t[idx].secs : 0, t);
         if ((size_t)m >= an - 1) { m = (int)an - 1; break; }
     }
     return m;
@@ -843,7 +986,14 @@ static int poll_cmd(void) {
                          g_nt ? g_cur + 1 : 0, g_nt, g_volume, g_mode_car ? "car" : "always", g_title);
         else if (!strncmp(c, "gs", 2)) {   // pocket radio: "<elapsed ms> <length ms> <station>\t<title>\t<artist>", or "-"
             char sn[64], ti[128], ar[128]; int el, len;
-            if (g_game_ok && !game_station_now(sn, sizeof sn, ti, sizeof ti, ar, sizeof ar, &el, &len))
+            uint64_t pend = g_game_ok && st_pending(now_s()) ? game_wheel_station(g_st_target) : 0;
+            if (g_rstop && !(g_game_ok && pt_radio_on())) m = snprintf(a, sizeof a, "S %s", g_rstop_name);   // stopped (first: a
+            else if (pend && pend != game_tuned()) {   // a station being switched to: its name now, the song once it plays   // switch
+                                                                                                                       // still pending)
+                if (pend == g_station || game_station_name(pend, sn, sizeof sn)) m = snprintf(a, sizeof a, "-");
+                else m = snprintf(a, sizeof a, "-1 -1 %s\t\t", sn);
+            }
+            else if (g_game_ok && !game_station_now(sn, sizeof sn, ti, sizeof ti, ar, sizeof ar, &el, &len))
                 m = snprintf(a, sizeof a, "%d %d %s\t%s\t%s", el, len, sn, ti, ar);
             else m = snprintf(a, sizeof a, "-");
         }
@@ -851,6 +1001,15 @@ static int poll_cmd(void) {
                  !strncmp(c, "artists", 7) || !strncmp(c, "album ", 6)) m = list_reply(c, a, sizeof a);
         else if (!strcmp(c, "stations")) {   // station picker: "<tuned index> <count>\n<name>\t<name>..." or "-"
             static char nm[1400]; int cur, k = g_game_ok ? game_stations(nm, sizeof nm, &cur) : -1;
+            if (k > 0 && g_rstop && !pt_radio_on()) {   // a game station stopped: still the station shown (not ours)
+                for (int i = 0; i < k; i++) if (game_wheel_station(i) == g_rstop) { cur = i; break; }
+            }
+            else if (k > 0 && st_pending(now_s()) && g_st_target < k) cur = g_st_target;   // (a station being switched to: its name)
+            else if (k > 0 && cur < 0 && g_foot && !g_paused) {   // the game's radio off, ours playing on foot (the controller /
+                int i = 0;                                        // TV through the service): ours is the station, not "Off"
+                for (char *q = nm; q; q = strchr(q, '\t'), q = q ? q + 1 : NULL, i++)
+                    if (!strncmp(q, APP_NAME, strlen(APP_NAME)) && (q[strlen(APP_NAME)] == '\t' || !q[strlen(APP_NAME)])) { cur = i; break; }
+            }
             m = k < 0 ? snprintf(a, sizeof a, "-") : snprintf(a, sizeof a, "%d %d\n%s", cur, k, nm);
         }
         else if (!strncmp(c, "nat ", 4)) {   // diagnostic: "nat <handler hex> [args: hex, or float with f suffix]" -> "ok r0 r1 r2" / "err n"
@@ -873,15 +1032,38 @@ static int poll_cmd(void) {
             int k = g_game_ok ? game_foot_radio(strstr(c + 9, "off") == NULL) : -9;
             m = snprintf(a, sizeof a, k ? "err" : "ok");
         }
+        else if (!strncmp(c, "station ", 8)) {   // "station <+1|-1>": the next / previous station on the wheel (ours included),
+            static char nm[1400]; int cur = -1, d = atoi(c + 8) < 0 ? -1 : 1, rnd = c[8] == 'r';   // "station r": a random game station
+            int n = g_game_ok ? game_stations(nm, sizeof nm, &cur) : -1, k = -9;      // (not ours, not the one playing)
+            if (n > 0 && rnd) {
+                int ours = -1, i = 0; for (char *q = nm; q; q = strchr(q, '\t'), q = q ? q + 1 : NULL, i++) if (!strncmp(q, APP_NAME, strlen(APP_NAME)) && (q[strlen(APP_NAME)] == '\t' || !q[strlen(APP_NAME)])) ours = i;
+                int left = n - (cur >= 0) - (ours >= 0 && ours != cur);
+                if (left > 0) { int r = (int)(((unsigned)rand()) % (unsigned)left); for (k = 0; k < n; k++) { if (k == cur || k == ours) continue; if (!r--) break; } }
+                if (k >= 0 && k < n) k = game_tune(k, 1) ? -1 : k; else k = -1;
+            }
+            else if (n > 0) {   // quick presses add up: each moves the target (shown at once by "stations"), the tune
+                                // waits for 0.4 s without a press (a tune per press retuned the game faster than it settles)
+                if (st_pending(now_s())) cur = g_st_target;
+                else if (cur < 0 && g_foot && !g_paused) {   // ours playing on foot (the game's radio off): step from ours
+                    int i = 0;
+                    for (char *q = nm; q; q = strchr(q, '\t'), q = q ? q + 1 : NULL, i++)
+                        if (!strncmp(q, APP_NAME, strlen(APP_NAME)) && (q[strlen(APP_NAME)] == '\t' || !q[strlen(APP_NAME)])) { cur = i; break; }
+                }
+                k = cur < 0 ? (d > 0 ? 0 : n - 1) : (cur + d + n) % n;
+                g_st_target = k; g_st_due = now_s() + 0.4; g_st_t = now_s();
+            }
+            if (k >= 0) L("station %s: wheel %d -> %d", rnd ? "shuffle" : d > 0 ? "+1" : "-1", cur, k);
+            m = k >= 0 ? snprintf(a, sizeof a, "ok %d", k) : snprintf(a, sizeof a, "err");
+        }
         else if (!strncmp(c, "tune ", 5)) {   // station picker: "ok", or "err <why>" (car: no vehicle radio / foot: no on-foot radio)
             int k = g_game_ok ? game_tune(atoi(c + 5), 1) : -9;
             m = snprintf(a, sizeof a, k ? "err %s" : "ok", k == -2 ? "vehicle" : k == -9 ? "game" : "failed");
         }
         else if (!strncmp(c, "diag", 4)) m = diag(a, sizeof a);
         else if (!strncmp(c, "spk", 3))   // the speaker settings (phone app's Settings page)
-            m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d", g_foot,
+            m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d", g_foot,
                          out_name(g_foot_out), g_pad_car, g_foot_vol, g_sync_ms, spk_connected(), g_car_lead, g_pocket, spk_mode(),
-                         g_game_ok ? pt_radio_on() : -1);
+                         g_game_ok ? pt_radio_on() : -1, g_game_ok ? pt_in_vehicle() : 0, g_media, g_split, g_lvl_foot, g_lvl_car, g_overall, g_pad_vol, spk_version() >= 7);
         if (m >= 0) {
             if (m > (int)sizeof a - 1) m = (int)sizeof a - 1;
             sendto(g_ctl, a, (size_t)m, 0, (struct sockaddr *)&from, fl);
@@ -907,11 +1089,25 @@ static int poll_cmd(void) {
 
 // ---------------- the game ----------------
 static double g_pad_t, g_feed_t, g_alive_t;
+static void station_due(double t) {   // the station pill's target, once the presses stopped
+    if (!g_st_due || t < g_st_due) return;
+    g_st_due = 0;
+    int r = g_game_ok ? game_tune(g_st_target, 1) : -9;
+    L("station: tune wheel %d (%s)", g_st_target, r ? "failed" : "ok");
+    if (r) g_st_t = 0;
+}
 static int poll_game(void) {
     double t = now_s();
     if (g_game_ok && t - g_alive_t >= 5.0) {
         g_alive_t = t;
         if (!game_alive()) { L("game: the process is gone"); return C_GONE; }
+    }
+    station_due(t);
+    {   // the wheel's icons in without the wheel (the station art on the phone): once per run, 10 s after attaching
+        static double seen_t; static int done;
+        if (!g_game_ok || !g_station) seen_t = 0;
+        else if (!seen_t) seen_t = t;
+        else if (!done && t - seen_t > 10) { done = 1; L("icons: load %d", game_icon_load()); }
     }
     if (g_game_ok && g_station && t - g_pad_t >= 0.05) {
         g_pad_t = t;
@@ -923,17 +1119,20 @@ static int poll_game(void) {
     }
     if (t - g_feed_t >= 0.25) {
         g_feed_t = t;
-        static double rv_t; if (t - rv_t >= 1) { rv_t = t; int o = g_radiovol; read_radiovol(); if (o != g_radiovol) apply_spk(); }
+        static double lv_t; if (t - lv_t >= 20) { lv_t = t; pt_levels(); }
+        static double rv_t; if (t - rv_t >= 1) { rv_t = t; int o = g_radiovol; read_radiovol(); if (read_media() || o != g_radiovol) apply_spk(); }
         static int hook_in, hook_tries; static double hook_t;   // the TV mute hook (controller only in the car): put in when
-        if (g_pad_car == 2 && g_game_ok && g_station && !hook_in && hook_tries < 20 && t - hook_t >= 3) {   // wanted; retried (a
+        if ((g_pad_car == 2 || (g_foot && (g_foot_out & 3) == SPK_PAD)) && g_game_ok && g_station && !hook_in && hook_tries < 20 && t - hook_t >= 3) {   // wanted; retried (a
             hook_t = t; hook_tries++;                                                                       // read can fail at start)
             if (!game_mute_hook(1)) { pt_mute_list(game_mute_list_addr()); hook_in = 1; }
             else if (strchr(g_skip, 'm')) hook_tries = 20;
             else L("tv mute: no hook yet (try %d of 20), zeroing the rings meanwhile", hook_tries);
         }
         if (g_game_ok && g_station) {   // pocket radio: the art shows the game station the car plays
-            uint64_t tn = game_tuned();
-            game_icon_station(pt_radio_on() && tn && tn != g_station ? tn : 0);
+            uint64_t tn = game_tuned(), pend = st_pending(t) ? game_wheel_station(g_st_target) : 0;
+            if (pend) game_icon_station(pend != g_station ? pend : 0);   // a station being switched to: its art at once
+            else if (g_rstop && !pt_radio_on()) game_icon_station(g_rstop);   // stopped: its art stays
+            else game_icon_station(pt_radio_on() && tn && tn != g_station ? tn : 0);
         }
         static long rd0 = -1; static double moved_t;
         long rp = pt_read_pos();
@@ -945,6 +1144,51 @@ static int poll_game(void) {
             g_active = a;
             L("radio feed %s", a ? "on (station playing)" : "off (station not streaming)");
             if (a && g_track_notify && g_title[0]) notify("\xe2\x99\xaa %s", g_title);
+        }
+    }
+    if (t - g_follow_t >= 0.05) {   // getting in / out: checked 20 times a second (the switch is heard at once)
+        g_follow_t = t;
+        if (g_game_ok && g_station) {   // in / out of a vehicle: one station. The station the radio you left played (the car's
+            // radio, or the on-foot one) goes to the radio you get to, once the game has switched (it picks its own: the
+            // car's last station, or the on-foot one's). Retried for 3 s; a station change of your own in that time wins
+            static int veh = -1; static uint64_t last_st, carry; static double sw_t; static int tries;
+            int v = pt_in_vehicle(), on = pt_radio_on(); uint64_t tn = game_tuned();
+            if (veh >= 0 && v != veh) {
+                carry = last_st; sw_t = t; tries = 0; L("follow: %s, carry %llx", v ? "in a vehicle" : "on foot", (unsigned long long)carry);
+                if (carry && carry != g_station) spk_hold(1);   // in / out with a game station: ours waits for it (a car radio
+                                                                // off when you get in is not "nothing playing")
+            }
+            veh = v;
+            split_tick(v);
+            if (g_rstop && on && tn) g_rstop = 0;   // a radio plays again (the wheel, a running car): not stopped
+            {   // the game's radio comes on our station (picked on the wheel, a car tuned to it): ours plays
+                static int was = -1; int now = on && tn == g_station;
+                if (was == 0 && now && g_user_pause) { g_user_pause = 0; g_pause_hand = 0; apply_pause(); L("our station tuned: playing"); }
+                if (was < 0 && now && g_user_pause) { g_user_pause = 0; g_pause_hand = 0; apply_pause(); L("our station on at the start: playing"); }
+                was = now;
+            }
+            if (g_pause_hand && !v && t - sw_t < 2) {   // paused, just out of a vehicle: the on-foot radio off (nothing carried;
+                carry = 0; spk_hold(g_rstop != 0);                  // for 2 s: the radio turned on later by hand stays on)
+                static double po_t; if (on && t - po_t > 0.3) { po_t = t; if (!game_foot_radio(0)) { g_pause_off = 1; L("paused: the on-foot radio off (out of a vehicle)"); } }
+            }
+            if (!v && !carry) { static double ad_t; if (t - ad_t >= 0.2) { ad_t = t; game_foot_adopt(); } }   // headphones: the game's wheel
+            if (carry) {
+                // as soon as the game has switched radios (the one it left off, or on with its own pick), then retried
+                int switched = !on || tn != carry;
+                if (t - sw_t > 4 || st_pending(t) || (on && tn == carry && t - sw_t >= 0.3)) {
+                    if (on && tn == carry) L("follow: %llx plays %s", (unsigned long long)carry, v ? "in the vehicle" : "on foot");
+                    carry = 0; spk_hold(g_rstop != 0);
+                } else if (switched && t - sw_t >= 0.15 + tries * 0.5 && tries < 6) {
+                    tries++; int r = game_follow(carry, v);
+                    L("follow: tune %llx %s (%d, try %d)", (unsigned long long)carry, v ? "in the vehicle" : "on foot", r, tries);
+                }
+            }
+            if (!carry && on && tn && t - sw_t > 0.8) {   // (not while the game still switches)
+                last_st = tn;
+                if (g_foot && !g_pause_hand) { uint64_t pa = v ? game_car_station() : tn; if (pa) game_prearm(pa, v); }   // in a vehicle: from its own radio   // the other radio (on foot / the vehicle's) waits on this station
+            }
+            else if (!carry && !on && t - sw_t > 0.8) last_st = 0;    // (a radio off: nothing to carry)
+            if (!carry) spk_hold(g_rstop != 0);   // a game station stopped: ours stays quiet (Stop is not "play mine")
         }
     }
     return C_NONE;
@@ -1060,7 +1304,10 @@ int main(void) {
         else L("control port %d busy: using %d", CTL_PORT, CTL_PORT_ALT);
     }
 
-    load_settings();
+    load_settings(); apply_gain();
+    // Starts paused: nothing plays on its own (on foot the speaker service would start our music at once). It plays
+    // when the game's radio is tuned to our station (the wheel, a car left on it) or on Play.
+    g_user_pause = 1; apply_pause();
     srand((unsigned)time(NULL));
     g_t = calloc(MAXT, sizeof *g_t);
     if (!g_t) { L("out of memory"); return 1; }
@@ -1121,7 +1368,7 @@ int main(void) {
     }
     pt_flush();
     spk_stop();
-    if (c == C_GONE) { L("game exited: stopping"); return 0; }   // nothing to restore in a dead process
+    if (c == C_GONE) { L("game exited: stopping"); spk_upgrade(L); return 0; }   // nothing to restore in a dead process
     pt_pause(1);
     if (g_cover) cover_stop();
     pt_mute_list(0);

@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <unistd.h>
 
 #include "cover.h"
@@ -126,6 +127,34 @@ static void bc7_encode(const uint8_t *rgba, uint8_t *out) {   // N x N RGBA -> (
         }
 }
 
+// BC1's tiled order (8-byte blocks): block address bits x0 y0 y1 x1 x2 y2 x3 y3 x4 x5 y4 y5 (bit 0 first; found from
+// the game's own BC1 station icons: the only order that decodes them cleanly)
+static uint32_t swz1(uint32_t x, uint32_t y) {
+    return ((x & 1) << 0) | ((y & 1) << 1) | ((y >> 1 & 1) << 2) | ((x >> 1 & 1) << 3) | ((x >> 2 & 1) << 4) |
+           ((y >> 2 & 1) << 5) | ((x >> 3 & 1) << 6) | ((y >> 3 & 1) << 7) | ((x >> 4 & 1) << 8) | ((x >> 5 & 1) << 9) |
+           ((y >> 4 & 1) << 10) | ((y >> 5 & 1) << 11);
+}
+// A BC1 texture -> BC7 in our texture's order: some stations' icons are BC1
+void cover_bc1_to_bc7(const uint8_t *bc1, uint8_t *bc7) {
+    static uint8_t rgba[N * N * 4];
+    for (int by = 0; by < N / 4; by++)
+        for (int bx = 0; bx < N / 4; bx++) {
+            const uint8_t *b = bc1 + swz1((uint32_t)bx, (uint32_t)by) * 8;
+            uint16_t c0 = (uint16_t)(b[0] | b[1] << 8), c1 = (uint16_t)(b[2] | b[3] << 8);
+            uint8_t c[4][4];
+            for (int k = 0; k < 2; k++) { uint16_t v = k ? c1 : c0;
+                c[k][0] = (uint8_t)((v >> 11 & 31) * 255 / 31); c[k][1] = (uint8_t)((v >> 5 & 63) * 255 / 63); c[k][2] = (uint8_t)((v & 31) * 255 / 31); c[k][3] = 255; }
+            for (int j = 0; j < 3; j++) {
+                if (c0 > c1) { c[2][j] = (uint8_t)((2 * c[0][j] + c[1][j]) / 3); c[3][j] = (uint8_t)((c[0][j] + 2 * c[1][j]) / 3); }
+                else { c[2][j] = (uint8_t)((c[0][j] + c[1][j]) / 2); c[3][j] = 0; }
+            }
+            c[2][3] = 255; c[3][3] = c0 > c1 ? 255 : 0;
+            uint32_t idx = (uint32_t)(b[4] | b[5] << 8 | b[6] << 16 | (uint32_t)b[7] << 24);
+            for (int i = 0; i < 16; i++) memcpy(rgba + ((by * 4 + i / 4) * N + bx * 4 + i % 4) * 4, c[idx >> (2 * i) & 3], 4);
+        }
+    bc7_encode(rgba, bc7);
+}
+
 // ---- fetch + decode ----
 // cover of the track, else of its album (the source decides) -> N x N RGBA (centre square, bilinear)
 static int fetch(const source *src, const char *id, const char *album, uint8_t *rgba) {
@@ -156,6 +185,7 @@ static int fetch(const source *src, const char *id, const char *album, uint8_t *
     return 0;
 }
 
+static uint8_t g_plain[N * N];               // the plain radio picture (BC7): no album art, a station's icon not loaded
 static void *thread(void *arg) {
     static uint8_t rgba[N * N * 4], bc7[N * N];
     int tick = 0;
@@ -169,16 +199,36 @@ static void *thread(void *arg) {
             int r = fetch(src, id, album, rgba);
             if (seq != g_seq) continue;                     // already skipped to another track
             if (r == 0) { bc7_encode(rgba, bc7); game_icon_set(bc7); if (g_log) g_log("cover: album art on the wheel icon"); }
-            else { game_icon_set(NULL); if (g_log) g_log("cover: none for this track (%d): the game's icon", r); }
+            else { game_icon_set(g_plain); if (g_log) g_log("cover: none for this track (%d): the plain radio picture", r); }
         }
-        if (++tick >= 10) { tick = 0; if (!pt_game_paused()) game_icon_tick(); }   // (no texture writes while the game is paused)
+        if (++tick >= 10 || game_icon_due()) { tick = 0; if (!pt_game_paused()) game_icon_tick(); }   // (no texture writes while the game is paused)
         usleep(100000);
     }
     return arg;
 }
 
+// A plain radio picture (dark tile, a dot and two pairs of broadcast arcs in the phone's red) for a game station whose
+// own icon the game hasn't loaded (it loads them as the radio wheel shows them).
+static void generic_radio(uint8_t *rgba) {
+    const float cx = 127.5f, cy = 127.5f;
+    for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++) {
+            float dx = x - cx, dy = y - cy, r = sqrtf(dx * dx + dy * dy), a = 0;
+            float side = fabsf(dx) / (r + 1e-3f);             // cos of the angle to the horizontal
+            if (r < 18) a = 1;
+            for (int k = 1; k <= 2; k++) {                     // arcs at 48 / 84 px, 12 px thick, +-50 degrees
+                float d = fabsf(r - (k == 1 ? 48.0f : 84.0f));
+                if (d < 6.5f && side > 0.64f) { float e = 6.5f - d; a = a > e ? a : (e > 1 ? 1 : e); }
+            }
+            if (a > 1) a = 1;
+            uint8_t *p = rgba + (y * N + x) * 4;
+            p[0] = (uint8_t)(28 + a * (255 - 28)); p[1] = (uint8_t)(28 + a * (59 - 28)); p[2] = (uint8_t)(30 + a * (48 - 30)); p[3] = 255;
+        }
+}
+
 int cover_start(void (*log)(const char *fmt, ...)) {
     g_log = log;
+    { static uint8_t rgba[N * N * 4]; generic_radio(rgba); bc7_encode(rgba, g_plain); game_icon_fallback(g_plain); }
     atomic_store(&g_quit, 0);
     if (pthread_create(&g_th, NULL, thread, NULL)) return -1;
     atomic_store(&g_running, 1);

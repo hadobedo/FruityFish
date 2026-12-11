@@ -10,6 +10,7 @@
 // and the car keeps "playing" when left running. Only PCM bytes inside the ring are written, never code.
 // Target: the station the radio is tuned to; after getting out, the last tuned station (the parked car).
 // Other mono streams of the target (DJ / link speech) are overwritten with silence.
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -54,11 +55,32 @@ static uint64_t rq(uint64_t a) { uint64_t v = 0; rd(a, &v, 8); return v; }
 static uint32_t rdw(uint64_t a) { uint32_t v = 0; rd(a, &v, 4); return v; }
 static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
 
+// Auto level: our music is brought to the loudness of the game's stations (measured: -14 dBFS RMS as the game is given
+// them; masters of commercial music run -8..-13), so the radio sits in the game's mix as its own stations do. A slow
+// loudness estimate (3 s attack, 12 s release, mean square) sets a gain of 0..-12 dB that moves at most 2 dB a second:
+// never a boost, no pumping within a song. pt_autolevel(0): as decoded (the manual trim, pt_gain, applies either way).
+static atomic_int g_auto = 1;
+static double g_al_ms = -1, g_al_db;   // the estimate (mean square, full scale 1), the gain in use (dB)
+#define AL_TARGET_DB -14.0
+void pt_autolevel(int on) { atomic_store(&g_auto, on); }
+double pt_autolevel_db(void) { return g_al_db; }
 void pt_push(const int16_t *pcm, int frames) {
     long w = atomic_load(&g_wr);
+    double ss = 0;
+    for (int i = 0; i < 2 * frames; i++) ss += (double)pcm[i] * pcm[i];
+    double ms = frames > 0 ? ss / (2.0 * frames) / (32768.0 * 32768.0) : 0;
+    if (g_al_ms < 0) g_al_ms = pow(10.0, AL_TARGET_DB / 10.0);
+    double tc = ms > g_al_ms ? 3.0 : 12.0, a = exp(-(double)frames / (48000.0 * tc));
+    if (ms > 1e-7) g_al_ms = g_al_ms * a + ms * (1 - a);   // (silence: not counted)
+    double want = atomic_load(&g_auto) ? AL_TARGET_DB - 10.0 * log10(g_al_ms + 1e-12) : 0;
+    if (want > 0) want = 0; if (want < -12) want = -12;
+    double step = 2.0 * frames / 48000.0, g0 = g_al_db;
+    g_al_db += want > g_al_db ? (want - g_al_db < step ? want - g_al_db : step) : -(g_al_db - want < step ? g_al_db - want : step);
+    double ga = pow(10.0, g0 / 20.0), gb = pow(10.0, g_al_db / 20.0);   // across the chunk: no step
     for (int i = 0; i < frames; i++) {
-        long k = (w + i) % QCAP;
-        g_q[2 * k] = pcm[2 * i]; g_q[2 * k + 1] = pcm[2 * i + 1];
+        long k = (w + i) % QCAP; double g = ga + (gb - ga) * i / (frames > 0 ? frames : 1);
+        int l = (int)lrint(pcm[2 * i] * g), r = (int)lrint(pcm[2 * i + 1] * g);
+        g_q[2 * k] = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l); g_q[2 * k + 1] = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
     }
     atomic_store(&g_wr, w + frames);
 }
@@ -85,6 +107,7 @@ void pt_mute_list(uint64_t addr) { atomic_store(&g_mlist, addr); }
 void pt_tee(int on) { if (on && !atomic_load(&g_tee)) atomic_store(&g_trd, atomic_load(&g_twr)); atomic_store(&g_tee, on); }
 
 // Diverted: the speaker service takes our queue (on foot); the game's rings get silence.
+static void lv_add(int k, const int16_t *o, long n2);
 long pt_take(int16_t *out, long frames) {
     if (!atomic_load(&g_divert) || atomic_load(&g_paused)) return 0;
     pthread_mutex_lock(&g_qm);
@@ -92,6 +115,7 @@ long pt_take(int16_t *out, long frames) {
     long r = atomic_load(&g_rd), have = atomic_load(&g_wr) - r, n = frames < have ? frames : have;
     for (long i = 0; i < n; i++) { long k = (r + i) % QCAP; out[2 * i] = g_q[2 * k]; out[2 * i + 1] = g_q[2 * k + 1]; }
     atomic_store(&g_rd, r + n);
+    if (n > 0) lv_add(0, out, 2 * n);   // (as decoded: the speaker service sets its own volume)
     pthread_mutex_unlock(&g_qm);
     return n;
 }
@@ -107,7 +131,26 @@ long pt_tee_take(int16_t *out, long frames) {
     return n;
 }
 
+// Levels (diagnostics: our music vs the game's stations as the game is given them): RMS and peak per 20 s, logged by
+// pt_levels(). Our gain (pt_gain, Q15: 32768 = as decoded) scales our PCM before the game gets it.
+static double g_lv_ss[2]; static long g_lv_n[2]; static int g_lv_pk[2];
+static atomic_int g_gain = 32768;
+void pt_gain(int q15) { atomic_store(&g_gain, q15 < 0 ? 0 : q15 > 32768 ? 32768 : q15); }
+static void lv_add(int k, const int16_t *o, long n2) {
+    for (long i = 0; i < n2; i++) { int v = o[i]; g_lv_ss[k] += (double)v * v; if (v < 0) v = -v; if (v > g_lv_pk[k]) g_lv_pk[k] = v; }
+    g_lv_n[k] += n2;
+}
+void pt_levels(void) {
+    static const char *nm[2] = { "ours", "game station" };
+    for (int k = 0; k < 2; k++) if (g_lv_n[k] > 48000) {
+        double rms = sqrt(g_lv_ss[k] / g_lv_n[k]) / 32768.0, pk = g_lv_pk[k] / 32768.0;
+        if (g_log) g_log("level: %s %.1f dBFS RMS, peak %.1f dBFS (%.1f s; auto level %.1f dB, trim %.1f dB)", nm[k], rms > 0 ? 20 * log10(rms) : -99.0,
+                         pk > 0 ? 20 * log10(pk) : -99.0, g_lv_n[k] / 96000.0, g_al_db, 20 * log10(atomic_load(&g_gain) / 32768.0 + 1e-9));
+        g_lv_ss[k] = 0; g_lv_n[k] = 0; g_lv_pk[k] = 0;
+    }
+}
 static void tee_push(const int16_t *o, long fr) {
+    if (!atomic_load(&g_ours)) lv_add(1, o, fr * 2);
     long w = atomic_load(&g_twr);
     for (long i = 0; i < fr; i++) { long k = (w + i) % TCAP; g_tq[2 * k] = o[2 * i]; g_tq[2 * k + 1] = o[2 * i + 1]; }
     atomic_store(&g_twr, w + fr);
@@ -120,11 +163,12 @@ static void pop(uint8_t *out, uint32_t n) {
     if (atomic_exchange(&g_flush, 0)) atomic_store(&g_rd, atomic_load(&g_wr));
     long r = atomic_load(&g_rd), have = atomic_load(&g_wr) - r, fr = n / 4;
     g_fed += fr < have ? fr : have; g_under += fr > have ? fr - have : 0;
-    int16_t *o = (int16_t *)out;
+    int16_t *o = (int16_t *)out; int g = atomic_load(&g_gain);
     for (long i = 0; i < fr; i++) {
-        if (i < have) { long k = (r + i) % QCAP; o[2 * i] = g_q[2 * k]; o[2 * i + 1] = g_q[2 * k + 1]; }
+        if (i < have) { long k = (r + i) % QCAP; o[2 * i] = (int16_t)(g_q[2 * k] * g >> 15); o[2 * i + 1] = (int16_t)(g_q[2 * k + 1] * g >> 15); }
         else o[2 * i] = o[2 * i + 1] = 0;
     }
+    if (have > 0) lv_add(0, o, 2 * (fr < have ? fr : have));
     atomic_store(&g_rd, r + (fr < have ? fr : have));
     pthread_mutex_unlock(&g_qm);
 }

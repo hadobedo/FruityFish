@@ -23,20 +23,30 @@
 extern const uint8_t spk_service_elf[];   // blob.S: the service, built from service.c
 
 static void (*L)(const char *fmt, ...);
+static atomic_int g_padvol = -1;   // the controller's own volume 0..100 (-1: the TV's), a v7 service
 static atomic_int g_foot = 1, g_out = SPK_TV, g_padcar, g_vol = 100, g_quit, g_flush, g_sync, g_carlead;
 void spk_carlead(int ms) { atomic_store(&g_carlead, ms); }
 static atomic_int g_ourlead;
 void spk_ourlead(int ms) { atomic_store(&g_ourlead, ms); }
+static int g_sent_padvol = -1;
 static int g_fd = -1, g_tried, g_route = -1, g_sent_vol = -1, g_sent_sync = -100000;
 static pthread_t g_th;
 
 void spk_set(int foot, int out, int pad_car, int vol, int sync_ms) {
-    atomic_store(&g_foot, foot); atomic_store(&g_out, out & 3); atomic_store(&g_padcar, pad_car); atomic_store(&g_vol, vol);
+    // an output setting changed (on foot, its output, the controller in a vehicle): the service drops its ~1 s queue,
+    // so the change is heard at once (the controller kept playing what it held)
+    int ch = atomic_exchange(&g_foot, foot) != foot;
+    ch |= atomic_exchange(&g_out, out & 3) != (out & 3);
+    ch |= atomic_exchange(&g_padcar, pad_car) != pad_car;
+    if (ch) atomic_store(&g_flush, 1);
+    atomic_store(&g_vol, vol);
     atomic_store(&g_sync, sync_ms);
 }
 int spk_connected(void) { return g_fd >= 0; }
 
 static uint32_t g_svc;   // the connected service's version (5: no SPK_STAT)
+void spk_padvol(int vol) { atomic_store(&g_padvol, vol); }
+int spk_version(void) { return g_fd >= 0 ? (int)g_svc : 0; }
 static int g_may_upgrade;   // replace an older service: only with no game running (injection pauses ShellUI)
 static int msg(uint32_t type, uint32_t len, const void *data) {   // header and data in one send
     static uint8_t b[sizeof(struct spk_hdr) + 1024 * 4];
@@ -48,7 +58,7 @@ static int msg(uint32_t type, uint32_t len, const void *data) {   // header and 
     for (size_t o = 0; o < n; ) { ssize_t k = send(g_fd, b + o, n - o, MSG_NOSIGNAL); if (k <= 0) return -1; o += (size_t)k; }
     return 0;
 }
-static void drop(void) { if (g_fd >= 0) close(g_fd); g_fd = -1; g_route = -1; g_sent_vol = -1; g_sent_sync = -100000; }
+static void drop(void) { if (g_fd >= 0) close(g_fd); g_fd = -1; g_route = -1; g_sent_vol = -1; g_sent_padvol = -1; g_sent_sync = -100000; }
 
 static int try_connect(void) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
@@ -117,6 +127,7 @@ static void cap_put(const int16_t *b, long n) {
     L("spk: car copy captured: /data/fruityfish/carcopy.wav%s", f ? "" : " (could not write)");
     g_capn = -1;
 }   // 0 the game's radio only, 1 on foot, 2 the car's copy
+static atomic_int g_hold;
 static void *thread(void *arg) {
     static int16_t buf[1024 * 2];
     double retry_at = 0;
@@ -134,18 +145,30 @@ static void *thread(void *arg) {
         int in_car = st == 2 && pt_radio_on() && pt_in_vehicle();   // (headphones: the radio is on on foot)
         // on foot (or the car radio off): ours plays here whatever the car was last tuned to; a car radio on another
         // station plays that one (ours waits). Tuned to ours but its stream not up yet: stay here till it is
-        int foot = atomic_load(&g_foot) && !paused && !in_car && !(pt_radio_on() && !ours);
-        int car = !foot && atomic_load(&g_padcar) && ((ours && in_car && !paused) || (!ours && pt_game_car()));   // ours or a game station
+        // (held: getting out with a game station on, the game turns the radio off before the station is carried to the
+        // on-foot radio; ours must not start in that gap: a blip of our song between the station and the station)
+        int foot = atomic_load(&g_foot) && !paused && !in_car && !(pt_radio_on() && !ours) && !atomic_load(&g_hold);
+        {   // just got in / out: the game switches radios (the one you get to can be off for a moment) and the main loop
+            // sets the hold within 50 ms: ours doesn't start in that time unless it already plays here
+            static int lv = -1; static double vt; struct timespec t2; clock_gettime(CLOCK_MONOTONIC, &t2);
+            double tn = t2.tv_sec + t2.tv_nsec / 1e9; int v = pt_in_vehicle();
+            if (v != lv) { lv = v; vt = tn; }
+            if (foot && last_mode != 1 && tn - vt < 0.25) foot = 0;
+        }
+        // the controller copy: in a vehicle as pad_car says; on foot a game station follows the on-foot output (as ours)
+        int veh = pt_in_vehicle(), out = atomic_load(&g_out);
+        int want = veh ? atomic_load(&g_padcar) > 0 : atomic_load(&g_foot) && (out & SPK_PAD);
+        int car = !foot && want && ((ours && in_car && !paused) || (!ours && (pt_game_car() || (!veh && pt_radio_on() && !paused))));
         {   // between two clips the game station has no stream for 0.1..0.3 s: stay in the car mode (no flush) through it
             static double seen; struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1);
             double tn = t1.tv_sec + t1.tv_nsec / 1e9;
             if (car) seen = tn;
-            else if (!foot && atomic_load(&g_padcar) && pt_radio_on() && !paused && last_mode == 2 && tn - seen < 0.6) car = 1;
+            else if (!foot && want && pt_radio_on() && !paused && last_mode == 2 && tn - seen < 0.6) car = 1;
         }
         int mode = foot ? 1 : car ? 2 : 0;
         int route = foot ? atomic_load(&g_out) : car ? SPK_PAD : 0;
         if (mode != last_mode) {
-            L("spk: %s", mode == 1 ? "on foot: playing through the speaker service" : mode == 2 ? (ours ? "in the car: copy to the controller" : "in the car: copy of the game station to the controller") : "game radio only");
+            L("spk: %s", mode == 1 ? "on foot: playing through the speaker service" : mode == 2 ? (ours ? "in the car: copy to the controller" : veh ? "in the car: copy of the game station to the controller" : "on foot: copy of the game station to the controller") : "game radio only");
             last_mode = mode; primed = 0; atomic_store(&g_mode_now, mode);
             if (g_fd >= 0 && msg(SPK_FLUSH, 0, NULL)) drop();   // nothing of the last mode plays in this one
         }
@@ -156,7 +179,8 @@ static void *thread(void *arg) {
             static double car_t; struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
             double tn = t0.tv_sec + t0.tv_nsec / 1e9;
             if (car) car_t = tn;
-            pt_tvmute(atomic_load(&g_padcar) == 2 && g_fd >= 0 && pt_radio_on() && tn - car_t < 1.5);
+            int mute = veh ? atomic_load(&g_padcar) == 2 : (out & 3) == SPK_PAD;   // controller only: in a vehicle pad_car 2, on foot out = pad
+            pt_tvmute(mute && g_fd >= 0 && pt_radio_on() && tn - car_t < 1.5);
         }
         if (!route) {
             pt_divert(0);
@@ -171,6 +195,8 @@ static void *thread(void *arg) {
         if (route != g_route) { if (msg(SPK_ROUTE, (uint32_t)route, NULL)) { drop(); continue; } g_route = route; }
         int vol = atomic_load(&g_vol) * 32768 / 100;
         if (vol != g_sent_vol) { if (msg(SPK_VOL, (uint32_t)vol, NULL)) { drop(); continue; } g_sent_vol = vol; }
+        int pv = atomic_load(&g_padvol); pv = pv < 0 ? vol : pv * 32768 / 100;
+        if (g_svc >= 7 && pv != g_sent_padvol) { if (msg(SPK_PADVOL, (uint32_t)pv, NULL)) { drop(); continue; } g_sent_padvol = pv; }
         int sync = atomic_load(&g_sync);
         if (car) { int d = atomic_load(&g_carlead) + (ours ? atomic_load(&g_ourlead) : 0) - sync - (PRIME - 1536) / 48; sync = d < 0 ? 0 : d > 500 ? -500 : -d; }   // the controller waits d
         if (sync != g_sent_sync) { if (msg(SPK_SYNC, (uint32_t)(int32_t)sync, NULL)) { drop(); continue; } g_sent_sync = sync; }
@@ -237,7 +263,21 @@ int spk_start(void (*log)(const char *fmt, ...)) {
     return pthread_create(&g_th, NULL, thread, NULL);
 }
 void spk_flush(void) { atomic_store(&g_flush, 1); }
+void spk_hold(int on) { atomic_store(&g_hold, on); }
 void spk_stop(void) {
     atomic_store(&g_quit, 1);
     pthread_join(g_th, NULL);
+}
+// The game gone (after spk_stop): an older service is replaced now, so the next game gets this one. FruitBasket starts
+// the radio with a game, when spk_prepare may not upgrade; this is the moment with no game running.
+void spk_upgrade(void (*log)(const char *fmt, ...)) {
+    L = log;
+    int i = 0;
+    while (inj_find("eboot.bin") > 0 && i++ < 40) usleep(250000);   // the exiting game stays listed a moment
+    if (i > 40) { L("spk: a game is still listed: the service is left as it is"); return; }
+    if (g_svc >= SPK_VERSION) return;
+    drop(); g_tried = 0; g_may_inject = 1; g_may_upgrade = 1;
+    int r = ensure();
+    g_may_inject = 0; g_may_upgrade = 0;
+    if (!r) { L("spk: the speaker service is v%u for the next game", g_svc); msg(SPK_ROUTE, 0, NULL); drop(); }
 }

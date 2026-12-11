@@ -20,8 +20,8 @@ compatible with the GTA6-FM-jellyfin radio it replaces.
 |---|---|
 | `np` | `<elapsed s> <length s> <playing\|paused> <cur>/<n> vol <v> sh <0\|1> q <queued> <artist - title>` |
 | `status` | `<playing\|paused> <cur>/<n> vol <v> mode <car\|always> <artist - title>` |
-| `upnext <off> <n>` | `<total>` then, per entry, `\n<q\|o><index>\t<artist - title>` |
-| `lib <off> <n>` | `<total>` then, per track, `\no<index>\t<artist - title>` |
+| `upnext <off> <n>` | `<total>` then, per entry, `\n<q\|o><index> <secs>\t<artist - title>` (`<secs>`: the length, 0 = unknown) |
+| `lib <off> <n>` | `<total>` then, per track, `\no<index> <secs>\t<artist - title>` |
 | `jf` | `ok <username>@<server>` or `error <reason>` for the latest Jellyfin load or sign-in attempt |
 | `src` | one line per source: `<id>\t<on 0/1>\t<tracks, -1 = not loaded>\t<status>`; ids `jellyfin`, `plex`, `local` |
 | `srcon <id>` / `srcoff <id>` | `ok` or `err source`: turn a source on or off in `sources=` (send `reload` to apply) |
@@ -29,10 +29,10 @@ compatible with the GTA6-FM-jellyfin radio it replaces.
 | `srcctl plex poll` | `wait`, `ok <server name>` (the library reloads) or `err <reason>`. Poll every 2–3 s after `pin` |
 | `albums <off> <n> [<artist>]` | `<total>`, then `a<album>\t<name>\t<artist · n tracks>` lines (all albums by name, or one artist's) |
 | `artists <off> <n>` | `<total>`, then `r<artist>\t<name>\t<n albums · n tracks>` lines |
-| `album <album> <off> <n>` | `<total>`, then `t<k> <track>\t<title>\t<no · artist>` lines (k: its place in the album) |
+| `album <album> <off> <n>` | `<total>`, then `t<k> <track> <secs>\t<title>\t<no · artist>` lines (k: its place in the album) |
 | `srcctl plex forget` | `ok`: drops the Plex server and token (the library reloads) |
-| `spk` | `foot <0\|1> out <tv\|pad\|both> padcar <0\|1\|2> vol <0..100> sync <ms> svc <0\|1> carlead <ms> pocket <0\|1> mode <0\|1\|2> radio <-1\|0\|1>`: speaker settings; mode 0 game radio only, 1 on foot, 2 the car's copy to the controller |
-| `gs` | the game station a car plays: `<elapsed ms> <length ms> <station>\t<title>\t<artist>`, or `-` |
+| `spk` | `foot <0\|1> out <tv\|pad\|both> padcar <0\|1\|2> vol <0..100> sync <ms> svc <0\|1> carlead <ms> pocket <0\|1> mode <0\|1\|2> radio <-1\|0\|1> veh <0\|1> media <-1..10> split <0\|1> mf <n> mc <n> overall <-1..10> pad <0..10> psvc <0\|1>`: speaker settings; mode 0 game radio only, 1 on foot, 2 the car's copy to the controller. `media` / `overall`: the game's levels (-1 unknown); `mf` / `mc`: the on-foot / vehicle levels; `pad`: the controller level; `psvc` 1: the service can set it (v7) |
+| `gs` | the game station playing: `<elapsed ms> <length ms> <station>\t<title>\t<artist>`, `S <station>` (stopped with `radiostop`), or `-` |
 | `diag` | free-form multi-line text for people (not parsed by the phone app) |
 
 - `np`: elapsed and length are `-1` when the length is unknown. `cur` is 1-based (0 with an empty library).
@@ -55,7 +55,12 @@ compatible with the GTA6-FM-jellyfin radio it replaces.
 | `playq <j>` | play queue entry j now; entries before it are dropped |
 | `enqueue <i>` | add track i to the queue (max 64), with a notification |
 | `shuffle` | toggle shuffle, reshuffle (the playing track stays), save `shuffle=` to radio.txt |
-| `pause` / `resume` | pause: the station's own audio plays, our queue is held. the phone app toggles by reading `status` first |
+| `pause` / `resume` | pause: our queue is held and the on-foot radio goes off. On a game station they act as `radiostop` / `radioplay`. The radio starts paused and plays when the game's radio is tuned to our station |
+| `radiostop` / `radioplay` | turn the game station off (on foot or the vehicle's) / on again |
+| `overall <0..10>` | the game's Overall level (the TV) |
+| `padvol <0..10>` | the controller's own level (speaker service v7, loaded with no game running) |
+| `split on\|off` / `mediafoot <0..10>` / `mediacar <0..10>` | separate on-foot / vehicle levels of the game's Media |
+| `autolevel on\|off` / `ourgain <dB>` | level our music to the game stations' loudness (default on) / a fixed trim |
 | `vol<N>` / `vol <N>` | stores N (the phone app sends 0..200 in steps of 10). Reported in `np` / `status`; **no audible effect**: the game's radio volume applies (same as the old radio in radio-output mode) |
 | `mode car\|always` | stored and reported; no effect |
 | `reload` | fetch the library again; the playing track and the queue are kept (matched by item id) |
@@ -87,7 +92,7 @@ command is accepted over UDP only.
 | `jellyfin.txt` | `url=`, `username=` and `password=` for initial sign-in. FruityMusic saves `token=` and removes `password=` after authentication. API key setup still uses `api_key=` and optional `user=`. Library filters are `playlist=`, `parent_id=`, `genre=` and `limit=`. |
 | `plex.txt` | `url=`, `token=`, `client=` (this console's Plex client id), `server=`, `section=` (one library by name or key), `limit=` |
 | `music/` | local files (MP3, FLAC, WAV, Ogg), any depth. Also read: `/mnt/usb0..7/music/`, `/mnt/usb0..7/radio/`, `/data/gta6-fm/` (top folder only) |
-| `radio.txt` | `sources=` (enabled sources in library order, default `jellyfin,plex,local`), `shuffle=`, `track_notify=`, `station=vault\|tuned` (template written if missing; old keys tolerated) |
+| `radio.txt` | `sources=` (enabled sources in library order, default `jellyfin,plex,local`), `shuffle=`, `track_notify=`, `station=vault\|tuned`, `split_volume=`, `media_foot=`, `media_car=`, `pad_volume=`, `auto_level=`, `our_gain_db=` (template written if missing; old keys tolerated) |
 | `radio.log` | log, truncated at start. Jellyfin credentials are omitted |
 | `nowplaying.txt` | the current `artist - title`, cut to 30 bytes |
 | `cmd.txt` | command file fallback (see above) |

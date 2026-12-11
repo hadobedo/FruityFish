@@ -11,12 +11,15 @@
 #include <string.h>
 #include <time.h>
 #include <sys/types.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/user.h>
 #include <ps5/kernel.h>
 #include "game.h"
+#include "fb/fbcode.h"
+#include "cover.h"
 #include "../config.h"
 
 #define GAME_TITLE   "PPSA38500"
@@ -36,7 +39,14 @@
 #define ST_ASSET     0x368u         // (game fact: station +0x368 = asset; asset +8 = u32 name hash, 0x1241D57)
 #define AS_FLAGS     0x1u           // (game fact: asset flags; (f & 0xC) == 4 hides the station, 0x6A9FC39)
 #define AS_HASH      0x8u
-#define VAULT_HASH   0x914C61B6u    // The Vault (our station dump + RageForge catalog)
+#define VAULT_HASH   0x914C61B6u    // The Vault (our station dump + RageForge catalog): story-locked, unlocked later in the game
+#define MUDCLUB_HASH 0xFD094486u    // Thrillbilly Mud Club: hidden, with its own UI row (name + icon)
+#define UNNAMED_HASH 0xBDB27099u    // an unnamed station in the game's data, never on the wheel (shares Radio On-U's track);
+                                    // on the wheel with Mud Club's UI row it plays FruityMusic (tested 2026-12-10)
+uint32_t g_donor = UNNAMED_HASH;    // our station's asset name hash (radio.txt station_hash=; the default falls back to
+                                    // The Vault where the game lacks it or Mud Club's row)
+#define VAULT_ICON   0x718DC4E912037335ull   // audio_mix_the_vault: the icon texture we paint (the phone app's art reads it too)
+static uint64_t g_donor_as, g_row_lent, g_row_icon0; static uint8_t g_donor_f0; static uint32_t g_row_hash0;   // what setup changed (stop: back)
 
 // wheel open
 #define TIME_FLAGS   0xB1B71ACull   // (game fact: u16 time flags, rebuilt per frame in 0x152C790; bit 0x04 at 0x152D512)
@@ -60,15 +70,23 @@
 #define TX_STRIDE    0xEB6B240ull
 #define TX_COUNT     0xEB6B244ull
 #define TX_LOADED    0xEB6B258ull
-// two label buffers, used in turn, in the page slack after the image's bss (memsz ends at 0xEBC54E8, mapped to
-// 0xEBC8000; nothing in the game references it). Same place GTA6-FM-jellyfin used.
-#define LBL_A        0xEBC6CC0ull
-#define LBL_B        0xEBC6D80ull
+// Our data in the game (phoned's data space, fb_data_alloc: one block per game run, by tag): the song-line station
+// (+0), the on-foot radio mailbox (+0x40, the wheel gate's flag at +0x7C), two label buffers used in turn (+0x100,
+// +0x1C0, 0xC0 each). Older builds kept these at fixed places in the page slack after the image's bss (OLD_*):
+// still recognized there (a game started with an older build).
+static uint64_t data_ptr(uint32_t off);
+#define LBL_A        data_ptr(0x100)
+#define LBL_B        data_ptr(0x1C0)
+#define OLD_LBL_A    0xEBC6CC0ull
+#define OLD_LBL_B    0xEBC6D80ull
+#define IS_LBL(p)    ((p) && ((p) == LBL_A || (p) == LBL_B || (p) == OLD_LBL_A || (p) == OLD_LBL_B))
 
 // song line: "current track of a station" (rdi = station) returns NULL for ours
 #define TRACK_FN     0x1F482B0ull   // (game fact: walks station +0x14 / +0x18 track objects; prologue below)
-#define BLANK_CAVE   0x936B5A0ull   // page padding after the code segment (ends at 0x93692DC)
-#define BLANK_VAR    0xEBC6E78ull   // u64: our station (bss slack)
+static uint64_t cave_at(int k, const char *tag, uint32_t len, uint64_t near);
+#define BLANK_CAVE   cave_at(0, "fruitymusic.blank", 48, TRACK_FN)
+#define OLD_BLANK_CAVE 0x936B5A0ull // (older builds: page padding after the code segment)
+#define BLANK_VAR    data_ptr(0)    // u64: our station
 static const uint8_t TRACK_PROLOGUE[7] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x56, 0x53 };  // push rbp; mov rbp,rsp; push r14; push rbx
 
 // queued script events (live label, wheel highlight)
@@ -84,6 +102,8 @@ static const uint8_t TRACK_PROLOGUE[7] = { 0x55, 0x48, 0x89, 0xE5, 0x41, 0x56, 0
 #define ICON_SLOTS   0xEB6F230ull   // (game fact: [ICON_SLOTS] + (u16 [obj + 6] << 4), 0x4ADE5E)
 #define TEX_VTABLE   0xA798C50ull   // (game fact: texture constructor 0x1081BD0)
 #define TEX_BC7      0x62
+#define TEX_BC1      0x47           // (game fact: the streamed-in station icons not in BC7 report 0x47; 256x256 = 32,768 bytes)
+#define TEX_BC1S     0x48
 #define ICON_BYTES   65536
 
 static game_log_fn L;
@@ -137,6 +157,38 @@ static int code_rw(uint64_t a, void *v, size_t n, int write) {
         a += c; p += c; n -= c;
     }
     return 0;
+}
+
+// ---- code and data space from phoned (FruitBasket 0.2+, fb/fbcode.h) ----
+// Code blocks come from phoned's pool (rel32 reach to near checked), never from fixed places in the eboot's padding;
+// a new block holds ud2 (0f 0b). Code pages are execute-only: no cave reads data from a code block (data: data_ptr).
+// Same tag, same address for the game's run (a restarted radio finds its caves). Asked again 10 s after a failure.
+static uint64_t cave_at(int k, const char *tag, uint32_t len, uint64_t near) {
+    static uint64_t at[8]; static pid_t pid[8]; static double fail_t[8];
+    if (g_pid <= 0 || k < 0 || k >= 8) return 0;
+    if (pid[k] == g_pid && at[k]) return at[k];
+    if (pid[k] == g_pid && now_s() - fail_t[k] < 10) return 0;
+    int st = 0; uint64_t a = fb_code_alloc(tag, len, near, &st);
+    pid[k] = g_pid; at[k] = a;
+    if (a) L("code space: %s at %llx (%u bytes)", tag, (unsigned long long)a, len);
+    else { fail_t[k] = now_s(); L("code space: %s: %s", tag, fb_code_err(st)); }
+    return a;
+}
+static uint64_t data_ptr(uint32_t off) {
+    static uint64_t at; static pid_t pid = -1; static double fail_t;
+    if (g_pid <= 0) return 0;
+    if (pid == g_pid && at) return at + off;
+    if (pid == g_pid && now_s() - fail_t < 10) return 0;
+    int st = 0; uint64_t a = fb_data_alloc("fruitymusic.data", 0x280, &st);
+    pid = g_pid; at = a;
+    if (a) L("data space: fruitymusic.data at %llx (0x280 bytes)", (unsigned long long)a);
+    else { fail_t = now_s(); L("data space: %s", fb_code_err(st)); }
+    return a ? a + off : 0;
+}
+static int blk_free(const uint8_t *b, size_t n) {   // a fresh block: ud2 (0f 0b) throughout (or zeros)
+    int ud = 1, z = 1;
+    for (size_t i = 0; i < n; i++) { if (b[i] != (i & 1 ? 0x0B : 0x0F)) ud = 0; if (b[i]) z = 0; }
+    return ud || z;
 }
 
 // ---- the process ----
@@ -211,78 +263,115 @@ uint64_t game_station_setup(void) {
     uint64_t st = 0, as = 0;
     for (uint32_t i = 0; i < n && !st; i++) {
         uint64_t a = station_asset(list[i]);
-        if (a && r32(a + AS_HASH) == VAULT_HASH) { st = list[i]; as = a; }
+        if (a && r32(a + AS_HASH) == g_donor) { st = list[i]; as = a; }
     }
-    if (!st) { L("game: The Vault (%08x) is not in the station list", VAULT_HASH); return 0; }
+    if (!st && g_donor == UNNAMED_HASH) { L("game: station %08x is not in the station list: The Vault instead", g_donor); g_donor = VAULT_HASH; return game_station_setup(); }
+    if (!st) { L("game: station %08x is not in the station list", g_donor); return 0; }
+    // a station without a UI row has no name or icon: lend it Mud Club's (hidden, so its row is unused)
+    uint64_t rows = r64(g_radio + R_UI_ROWS); uint16_t rc = r16(g_radio + R_UI_COUNT); uint64_t mine = 0, mud = 0;
+    for (uint16_t i = 0; rows && i < rc && i < 64; i++) {
+        uint32_t h = r32(rows + i * 0x18ull);
+        if (h == g_donor) mine = rows + i * 0x18ull;
+        if (h == MUDCLUB_HASH) mud = rows + i * 0x18ull;
+    }
+    if (!mine && !mud && g_donor == UNNAMED_HASH) { L("game: no UI row to lend station %08x: The Vault instead", g_donor); g_donor = VAULT_HASH; return game_station_setup(); }
+    if (!mine && g_donor != MUDCLUB_HASH && mud) {
+        // its icon: The Vault's texture, not Mud Club's (FruitBasket paints its phone icon into radio_mudclub: our cover
+        // replaced it, 2026-12-10)
+        uint64_t ik = VAULT_ICON, i0 = r64(mud + 8);
+        if (wr(mud + 8, &ik, 8) || wr(mud, &g_donor, 4)) { wr(mud + 8, &i0, 8); L("game: could not lend Mud Club's UI row"); return 0; }
+        g_row_lent = mud; g_row_hash0 = MUDCLUB_HASH; g_row_icon0 = i0;
+        L("game: station %08x gets Mud Club's UI row (%llx)", g_donor, (unsigned long long)mud);
+    } else if (!mine && g_row_lent != mud) L("game: station %08x has no UI row (no name / icon)", g_donor);
     uint8_t f = 0, one = 1;
     if (rd(as + AS_FLAGS, &f, 1)) return 0;
-    if (f & 0x4) {
-        uint8_t nf = (uint8_t)(f & ~0x4);
-        if (wr(as + AS_FLAGS, &nf, 1) || wr(g_radio + R_LIST_DIRTY, &one, 1)) { L("game: could not unhide The Vault"); return 0; }
-        L("game: The Vault on the wheel (flags %02x -> %02x)", f, nf);
+    uint8_t nf = f;
+    if ((f & 0xC) == 4) nf &= (uint8_t)~0x4;            // hidden, first kind (The Vault: story-locked)
+    if ((f & 0x30) == 0x10) nf &= (uint8_t)~0x10;       // hidden, second kind (Mud Club and ~117 others)
+    if (nf != f) {
+        if (wr(as + AS_FLAGS, &nf, 1) || wr(g_radio + R_LIST_DIRTY, &one, 1)) { L("game: could not unhide station %08x", g_donor); return 0; }
+        if (!g_donor_as) { g_donor_as = as; g_donor_f0 = f; }
+        L("game: station %08x on the wheel (flags %02x -> %02x)", g_donor, f, nf);
     }
-    if (st != g_station) L("game: our station = The Vault %llx", (unsigned long long)st);
+    if (st != g_station) L("game: our station = %08x %llx", g_donor, (unsigned long long)st);
     g_station = st;
     if (!strchr(g_skip, 'b')) blank_song_line(st);
     return st;
 }
 
 // ---- song line: blank for our station ----
-// Cave: if (rdi == [BLANK_VAR] && rdi) return NULL; else <the site's own first 7 bytes>, jmp site + 7.
-// If another payload already put a jmp on the site, the cave chains to that jmp's target instead.
+// Cave: if (rdi == [var] && rdi) return NULL; else <the site's own first 7 bytes>, jmp site + 7 (var by imm64: data
+// space). If another payload already put a jmp on the site, the cave chains to that jmp's target instead.
+#define BH 26   // the cave's head; then the prologue + jmp (38 bytes) or the chain jmp (31)
 static uint8_t g_site_orig[8];
 static int g_blank_on;
+static uint64_t g_blank_cave;
 
+static int old_site_bytes(uint64_t cave, int h, const uint8_t s[8], uint8_t out[8]) {   // the site before the cave at
+    uint8_t k[40];                                                                          // cave (head h) went in
+    if (code_rw(cave, k, sizeof k, 0)) return -1;
+    if (!memcmp(k + h, TRACK_PROLOGUE, 7) && k[h + 7] == 0xE9) { memcpy(out, TRACK_PROLOGUE, 7); out[7] = s[7]; return 0; }
+    if (k[h] == 0xE9) {
+        int32_t cr; memcpy(&cr, k + h + 1, 4);
+        int32_t orel = (int32_t)(cave + h + 5 + (int64_t)cr - (TRACK_FN + 5));
+        memcpy(out, s, 8); memcpy(out + 1, &orel, 4); return 0;
+    }
+    return -1;
+}
 static void blank_song_line(uint64_t st) {
     if (g_blank_on) return;
-    uint8_t s[8], c[32];
-    if (wr(BLANK_VAR, &st, 8)) { L("song line: var write failed"); return; }
+    uint64_t cave = BLANK_CAVE, var = BLANK_VAR;
+    if (!cave || !var) { L("song line: no code / data space: not blanked"); return; }
+    uint8_t s[8], c[48];
+    if (wr(var, &st, 8)) { L("song line: var write failed"); return; }
     if (code_rw(TRACK_FN, s, 8, 0)) { L("song line: site unreadable"); return; }
-    int32_t r1 = (int32_t)(BLANK_VAR - (BLANK_CAVE + 7)), r2;
-    static const uint8_t head[20] = { 0x48, 0x8B, 0x05, 0, 0, 0, 0,    // mov rax, [rip + var]
-                                      0x48, 0x85, 0xC0, 0x74, 0x08,    // test rax, rax; je cont
-                                      0x48, 0x39, 0xC7, 0x75, 0x03,    // cmp rdi, rax; jne cont
-                                      0x31, 0xC0, 0xC3 };              // xor eax, eax; ret
+    if (s[0] == 0xE9) {                       // an older build's cave (a fixed place): the site as it was before it
+        int32_t rel; memcpy(&rel, s + 1, 4);
+        if (TRACK_FN + 5 + (int64_t)rel == OLD_BLANK_CAVE) {
+            uint8_t o[8];
+            if (old_site_bytes(OLD_BLANK_CAVE, 20, s, o) || code_rw(TRACK_FN, o, 8, 1)) { L("song line: an older build's cave in: not changed"); return; }
+            memcpy(s, o, 8);
+            L("song line: an older build's cave taken out");
+        }
+    }
+    static const uint8_t head[BH] = { 0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,   // mov rax, imm64 var
+                                      0x48, 0x8B, 0x00,                    // mov rax, [rax]
+                                      0x48, 0x85, 0xC0, 0x74, 0x08,        // test rax, rax; je cont
+                                      0x48, 0x39, 0xC7, 0x75, 0x03,        // cmp rdi, rax; jne cont
+                                      0x31, 0xC0, 0xC3 };                  // xor eax, eax; ret
     memset(c, 0xCC, sizeof c);
     memcpy(c, head, sizeof head);
-    memcpy(c + 3, &r1, 4);
-    size_t cn;
+    memcpy(c + 2, &var, 8);
+    size_t cn; int32_t r2;
     uint8_t site[8];
     memcpy(site, s, 8);
     if (s[0] == 0xE9) {                       // someone's jmp: chain to its target
         int32_t rel; memcpy(&rel, s + 1, 4);
         uint64_t old = TRACK_FN + 5 + (int64_t)rel;
-        if (old == BLANK_CAVE) {              // an earlier run's: its cave tells what the site was
-            uint8_t k[32];
-            if (code_rw(BLANK_CAVE, k, 32, 0)) return;
-            if (!memcmp(k + 20, TRACK_PROLOGUE, 7) && k[27] == 0xE9) { memcpy(g_site_orig, TRACK_PROLOGUE, 7); g_site_orig[7] = s[7]; }
-            else if (k[20] == 0xE9) {
-                int32_t cr; memcpy(&cr, k + 21, 4);
-                int32_t orel = (int32_t)(BLANK_CAVE + 25 + (int64_t)cr - (TRACK_FN + 5));
-                memcpy(g_site_orig, s, 8); memcpy(g_site_orig + 1, &orel, 4);
-            } else return;
-            g_blank_on = 1;
+        if (old == cave) {                    // an earlier run's: its cave tells what the site was
+            if (old_site_bytes(cave, BH, s, g_site_orig)) return;
+            g_blank_on = 1; g_blank_cave = cave;
             L("song line: blank already in");
             return;
         }
-        c[20] = 0xE9; r2 = (int32_t)(old - (BLANK_CAVE + 25)); memcpy(c + 21, &r2, 4); cn = 25;
-        int32_t nrel = (int32_t)(BLANK_CAVE - (TRACK_FN + 5)); memcpy(site + 1, &nrel, 4);
+        c[BH] = 0xE9; r2 = (int32_t)(old - (cave + BH + 5)); memcpy(c + BH + 1, &r2, 4); cn = BH + 5;
+        int32_t nrel = (int32_t)(cave - (TRACK_FN + 5)); memcpy(site + 1, &nrel, 4);
     } else if (!memcmp(s, TRACK_PROLOGUE, 7)) {
-        memcpy(c + 20, TRACK_PROLOGUE, 7);
-        c[27] = 0xE9; r2 = (int32_t)(TRACK_FN + 7 - (BLANK_CAVE + 32)); memcpy(c + 28, &r2, 4); cn = 32;
-        int32_t nrel = (int32_t)(BLANK_CAVE - (TRACK_FN + 5));
+        memcpy(c + BH, TRACK_PROLOGUE, 7);
+        c[BH + 7] = 0xE9; r2 = (int32_t)(TRACK_FN + 7 - (cave + BH + 12)); memcpy(c + BH + 8, &r2, 4); cn = BH + 12;
+        int32_t nrel = (int32_t)(cave - (TRACK_FN + 5));
         site[0] = 0xE9; memcpy(site + 1, &nrel, 4); site[5] = 0x90; site[6] = 0x90;   // byte 7 stays
     } else { L("song line: unexpected site bytes %02x %02x %02x: not blanked", s[0], s[1], s[2]); return; }
     uint8_t cur[48];
-    if (code_rw(BLANK_CAVE, cur, sizeof cur, 0)) { L("song line: cave area unreadable"); return; }
+    if (code_rw(cave, cur, sizeof cur, 0)) { L("song line: cave area unreadable"); return; }
     if (memcmp(cur, c, cn)) {
-        for (size_t i = 0; i < sizeof cur; i++) if (cur[i]) { L("song line: cave area not free"); return; }
-        if (code_rw(BLANK_CAVE, c, cn, 1) || code_rw(BLANK_CAVE, cur, cn, 0) || memcmp(cur, c, cn)) { L("song line: cave write failed"); return; }
+        if (!blk_free(cur, sizeof cur)) { L("song line: cave block holds something else"); return; }
+        if (code_rw(cave, c, cn, 1) || code_rw(cave, cur, cn, 0) || memcmp(cur, c, cn)) { L("song line: cave write failed"); return; }
     }
     if (code_rw(TRACK_FN, site, 8, 1)) { L("song line: site write failed"); return; }   // one 8-byte write
     memcpy(g_site_orig, s, 8);
-    g_blank_on = 1;
-    L("song line: blank in (site %llx -> cave %llx, %s)", (unsigned long long)TRACK_FN, (unsigned long long)BLANK_CAVE,
+    g_blank_on = 1; g_blank_cave = cave;
+    L("song line: blank in (site %llx -> cave %llx, %s)", (unsigned long long)TRACK_FN, (unsigned long long)cave,
       s[0] == 0xE9 ? "chained" : "own prologue");
 }
 
@@ -291,7 +380,7 @@ static void unblank_song_line(void) {
     uint8_t s[8];
     if (!code_rw(TRACK_FN, s, 8, 0) && s[0] == 0xE9) {
         int32_t rel; memcpy(&rel, s + 1, 4);
-        if (TRACK_FN + 5 + (int64_t)rel == BLANK_CAVE) {
+        if (TRACK_FN + 5 + (int64_t)rel == g_blank_cave) {
             if (g_site_orig[0] == 0xE9) code_rw(TRACK_FN + 1, g_site_orig + 1, 4, 1);   // the other jmp's target again
             else code_rw(TRACK_FN, g_site_orig, 8, 1);
         }
@@ -354,20 +443,20 @@ static char g_label[0xC0];                   // what the label should say
 static uint64_t vault_row(void) {             // The Vault's UI row
     uint64_t rows = g_radio ? r64(g_radio + R_UI_ROWS) : 0;
     uint16_t n = g_radio ? r16(g_radio + R_UI_COUNT) : 0;
-    for (uint16_t i = 0; rows && i < n && i < 64; i++) if (r32(rows + i * 0x18ull) == VAULT_HASH) return rows + i * 0x18ull;
+    for (uint16_t i = 0; rows && i < n && i < 64; i++) if (r32(rows + i * 0x18ull) == g_donor) return rows + i * 0x18ull;
     return 0;
 }
 static int label_target(void) {             // 1 = g_txt is valid
     uint64_t vt = 0, str = 0;
     if (g_txt && !rd(g_txt, &vt, 8) && vt == TEXT_VT && !rd(g_txt + 8, &str, 8) &&
-        (str == LBL_A || str == LBL_B || str == g_txt_orig)) return 1;
+        (IS_LBL(str) || str == g_txt_orig)) return 1;
     if (g_txt) L("label: text object %llx changed: looking again", (unsigned long long)g_txt);
     g_txt = g_txt_orig = 0;
     uint64_t row = vault_row();
     uint32_t key = row ? r32(row + 4) : 0;
     uint64_t o = key ? text_find(key) : 0;
     if (!o || rd(o, &vt, 8) || vt != TEXT_VT || rd(o + 8, &str, 8) || !str) return 0;
-    if (str == LBL_A || str == LBL_B) {      // still ours from a run that did not restore it: its saved original
+    if (IS_LBL(str)) {                       // still ours from a run that did not restore it: its saved original
         FILE *f = fopen(LABEL_STATE, "r");
         unsigned long long so = 0, sp = 0; int spid = 0;
         if (f) { if (fscanf(f, "%d %llx %llx", &spid, &so, &sp) != 3) spid = 0; fclose(f); }
@@ -391,12 +480,13 @@ static void live_request(void);
 static void label_apply(void) {
     if (strchr(g_skip, 'l')) return;
     if (!g_station || !g_label[0] || !label_target()) return;
-    uint64_t str = r64(g_txt + 8);
-    if (str == LBL_A || str == LBL_B) {
+    uint64_t str = r64(g_txt + 8), la = LBL_A, lb = LBL_B;
+    if (!la || !lb) return;                   // no data space (yet)
+    if (str == la || str == lb) {
         static char cur[sizeof g_label];
         if (!rd(str, cur, sizeof cur) && !strncmp(cur, g_label, sizeof cur)) return;
     }
-    uint64_t buf = str == LBL_A ? LBL_B : LBL_A;
+    uint64_t buf = str == la ? lb : la;
     size_t n = strlen(g_label) + 1;
     if (wr(buf, g_label, n) || wr(g_txt + 8, &buf, 8)) { L("label: write failed"); return; }
     L("label: \"%s\"", g_label);
@@ -425,12 +515,19 @@ void game_station_restore(void) {
     foot_unhook();
     unblank_song_line();
     uint64_t vt = 0, str = 0;
-    if (g_txt && !rd(g_txt, &vt, 8) && vt == TEXT_VT && !rd(g_txt + 8, &str, 8) && (str == LBL_A || str == LBL_B)) {
+    if (g_txt && !rd(g_txt, &vt, 8) && vt == TEXT_VT && !rd(g_txt + 8, &str, 8) && IS_LBL(str)) {
         wr(g_txt + 8, &g_txt_orig, 8);
-        L("label: The Vault's own name back");
+        L("label: the station's own name back");
     }
     g_label[0] = 0;
     g_txt = g_txt_orig = 0;
+    if (g_donor != VAULT_HASH && g_donor_as) {          // a hidden donor: hidden again (The Vault stays: the story may have unlocked it)
+        uint8_t one = 1;
+        if (!wr(g_donor_as + AS_FLAGS, &g_donor_f0, 1)) { wr(g_radio + R_LIST_DIRTY, &one, 1); L("game: station %08x hidden again", g_donor); }
+        g_donor_as = 0;
+    }
+    if (g_row_lent && r32(g_row_lent) == g_donor) { wr(g_row_lent, &g_row_hash0, 4); if (g_row_icon0) wr(g_row_lent + 8, &g_row_icon0, 8); L("game: Mud Club's UI row back"); }
+    g_row_lent = 0;
 }
 
 // ---- wheel open ----
@@ -631,7 +728,23 @@ void game_live_tick(void) {
 // sorted u64 entries whose low 41 bits == key >> 23; object = [[ICON_PAGES + bits 41..48 * 8]] + bits 49..63 * 8;
 // texture = [[ICON_SLOTS] + (u16 [object + 6] << 4)]; texture u16 width / height at +0x38 / +0x3A, u8 format at
 // +0x3F, pixel memory at +0x18.) The UI row's icon key is row +8.
-static uint64_t icon_texture(uint64_t key) {   // a 256x256 BC7 icon texture by its key, else 0
+static uint64_t icon_obj(uint64_t key) {   // an icon's catalog record (u16 +6: its slot, 0 = not loaded), else 0
+    if (!key) return 0;
+    uint32_t b = (uint32_t)(key & 0xFFF);
+    uint64_t bucket = r64(ICON_BUCKETS + b * 8ull), ent = 0;
+    uint16_t cnt = r16(ICON_COUNTS + b * 2ull);
+    for (uint16_t i = 0; bucket && i < cnt && i < 512 && !ent; i++) {
+        uint64_t e = r64(bucket + i * 8ull);
+        if ((e & ((1ull << 41) - 1)) == key >> 23) ent = e;
+    }
+    if (!ent) return 0;
+    uint64_t page = r64(ICON_PAGES + ((ent >> 41) & 0xFF) * 8);
+    return page ? r64(page) + (ent >> 49) * 8 : 0;
+}
+static uint64_t icon_texture_f(uint64_t key, uint8_t *fmt_out);
+static uint64_t icon_texture(uint64_t key) { uint8_t f = 0; uint64_t t = icon_texture_f(key, &f); return f == TEX_BC7 ? t : 0; }
+// a 256x256 icon texture by its key (BC7, or BC1: some stations' icons are), else 0
+static uint64_t icon_texture_f(uint64_t key, uint8_t *fmt_out) {
     if (!key) return 0;
     uint32_t b = (uint32_t)(key & 0xFFF);
     uint64_t bucket = r64(ICON_BUCKETS + b * 8ull), ent = 0;
@@ -644,19 +757,32 @@ static uint64_t icon_texture(uint64_t key) {   // a 256x256 BC7 icon texture by 
     uint64_t page = r64(ICON_PAGES + ((ent >> 41) & 0xFF) * 8), obj = page ? r64(page) + (ent >> 49) * 8 : 0;
     uint64_t slots = r64(ICON_SLOTS);
     if (!obj || !slots) return 0;
-    uint64_t tex = r64(slots + ((uint64_t)r16(obj + 6) << 4));
+    uint16_t slot = r16(obj + 6);   // 0: the icon isn't loaded (slots[0] is the free list's marker: it held another
+    if (!slot) return 0;            // texture, FruitBasket's phone icon, which got our cover, 2026-12-10)
+    uint64_t tex = r64(slots + ((uint64_t)slot << 4));
     uint16_t wh[2] = { 0, 0 }; uint8_t fmt = 0;
     if (!tex || r64(tex) != TEX_VTABLE || rd(tex + 0x38, wh, 4) || rd(tex + 0x3F, &fmt, 1) ||
-        wh[0] != 256 || wh[1] != 256 || fmt != TEX_BC7) return 0;
+        wh[0] != 256 || wh[1] != 256 || (fmt != TEX_BC7 && fmt != TEX_BC1 && fmt != TEX_BC1S)) return 0;
+    *fmt_out = fmt;
     return tex;
 }
 static uint64_t vault_texture(void) { uint64_t row = vault_row(); return row ? icon_texture(r64(row + 8)) : 0; }
-static uint64_t station_texture(uint64_t st) {     // a station's wheel icon (its UI row by the asset's name hash)
+static uint64_t station_texture_f(uint64_t st, uint8_t *fmt) {     // a station's wheel icon (its UI row by the asset's name hash)
     uint32_t h = r32(station_asset(st) + AS_HASH);
     uint64_t rows = g_radio ? r64(g_radio + R_UI_ROWS) : 0;
     uint16_t c = g_radio ? r16(g_radio + R_UI_COUNT) : 0;
     for (uint16_t i = 0; h && rows && i < c && i < 256; i++)
-        if (r32(rows + i * 0x18ull) == h) return icon_texture(r64(rows + i * 0x18ull + 8));
+        if (r32(rows + i * 0x18ull) == h) return icon_texture_f(r64(rows + i * 0x18ull + 8), fmt);
+    return 0;
+}
+// a station's icon as BC7 (ours is a BC7 texture): BC1 converted (cover.c). 0 ok, -1 not loaded
+static int station_icon(uint64_t st, uint8_t *out) {
+    uint8_t f = 0; uint64_t tx = station_texture_f(st, &f), px = tx ? r64(tx + 0x18) : 0;
+    if (!px) return -1;
+    if (f == TEX_BC7) return rd(px, out, ICON_BYTES) ? -1 : 0;
+    static uint8_t bc1[ICON_BYTES / 2];
+    if (rd(px, bc1, sizeof bc1)) return -1;
+    cover_bc1_to_bc7(bc1, out);
     return 0;
 }
 
@@ -664,6 +790,8 @@ static uint8_t g_orig[ICON_BYTES], g_ours[ICON_BYTES], g_stn[ICON_BYTES];
 static int g_have_orig, g_ours_on;
 static uint64_t g_icon_st, g_stn_of;         // pocket radio: show this station's icon (copied in g_stn) in our texture
 static int g_stn_in;                         // g_stn is in the texture now
+static uint8_t g_fb[ICON_BYTES]; static int g_fb_on, g_stn_fb;   // the plain radio picture; g_stn holds it (retry the real one)
+void game_icon_fallback(const uint8_t *bc7) { memcpy(g_fb, bc7, ICON_BYTES); g_fb_on = 1; }
 static uint64_t g_pix;                       // the texture's pixel memory as last seen
 
 static void save_original(const uint8_t *cur) {
@@ -674,6 +802,33 @@ static void save_original(const uint8_t *cur) {
     if ((f = fopen(ICON_BACKUP, "wb"))) { fwrite(g_orig, 1, ICON_BYTES, f); fclose(f); }
 }
 
+// Station icons: the game keeps only some loaded (the radio wheel loads them all while it is open). Each one seen
+// loaded is saved as DATA_DIR/icons/<asset name hash>.bc7 (the console's own copy of the game's texture) for later.
+static int icon_cache_load(uint32_t h, uint8_t *out) {
+    char p[96]; snprintf(p, sizeof p, DATA_DIR "/icons/%08x.bc7", h);
+    FILE *f = h ? fopen(p, "rb") : NULL; if (!f) return -1;
+    size_t n = fread(out, 1, ICON_BYTES, f); fclose(f);
+    return n == ICON_BYTES ? 0 : -1;
+}
+static void icon_cache_tick(void) {          // ~1 s: save the wheel stations' loaded icons not saved yet
+    static uint32_t saved[64]; static int nsaved, dir_ok; static double last;
+    double t = now_s(); if (t - last < 2.0) return; last = t;
+    uint32_t w = g_radio ? r32(g_radio + R_WHEEL) : 0; static uint64_t st[64]; static uint8_t buf[ICON_BYTES];
+    if (w < 1 || w > 64 || rd(g_radio + R_LIST, st, w * 8ull)) return;
+    for (uint32_t i = 0; i < w; i++) {
+        if (!st[i] || st[i] == g_station) continue;
+        uint32_t h = r32(station_asset(st[i]) + AS_HASH); int k;
+        for (k = 0; k < nsaved && saved[k] != h; k++) {}
+        if (!h || k < nsaved) continue;
+        char p[96]; snprintf(p, sizeof p, DATA_DIR "/icons/%08x.bc7", h);
+        FILE *f = fopen(p, "rb"); if (f) { fclose(f); if (nsaved < 64) saved[nsaved++] = h; continue; }
+        if (station_icon(st[i], buf)) continue;
+        if (!dir_ok) { mkdir(DATA_DIR "/icons", 0777); dir_ok = 1; }
+        if (!(f = fopen(p, "wb"))) continue;
+        size_t n = fwrite(buf, 1, ICON_BYTES, f); fclose(f);
+        if (n == ICON_BYTES) { if (nsaved < 64) saved[nsaved++] = h; L("icon: saved station %08x's icon", h); } else remove(p);
+    }
+}
 void game_icon_tick(void) {
     if (strchr(g_skip, 'i')) return;
     uint64_t tex = vault_texture(), pix = tex ? r64(tex + 0x18) : 0;
@@ -690,9 +845,16 @@ void game_icon_tick(void) {
     // pocket radio: the car plays a game station: its icon in our texture (the phone's art), except while the radio
     // wheel is open (there our slot shows our cover / icon, the game's own slot its icon)
     int stn = g_icon_st && !g_wheel_seen;
-    if (stn && g_stn_of != g_icon_st) {
-        uint64_t t2 = station_texture(g_icon_st), p2 = t2 ? r64(t2 + 0x18) : 0;
-        if (!p2 || rd(p2, g_stn, ICON_BYTES)) stn = 0; else g_stn_of = g_icon_st;
+    icon_cache_tick();
+    if (stn && (g_stn_of != g_icon_st || g_stn_fb)) {   // (a fallback: the station's own icon may have loaded since)
+        if (!station_icon(g_icon_st, g_stn)) { g_stn_of = g_icon_st; g_stn_fb = 0; }
+        else if (g_stn_of != g_icon_st && !icon_cache_load(r32(station_asset(g_icon_st) + AS_HASH), g_stn)) {
+            g_stn_of = g_icon_st; g_stn_fb = 1;   // (the saved copy; still try the live one)
+            L("icon: station %llx's icon from the saved copy", (unsigned long long)g_icon_st);
+        }
+        else if (g_fb_on && g_stn_of != g_icon_st) { memcpy(g_stn, g_fb, ICON_BYTES); g_stn_of = g_icon_st; g_stn_fb = 1;
+                                                     L("icon: station %llx's icon is not loaded: the plain radio picture", (unsigned long long)g_icon_st); }
+        else if (!g_fb_on) stn = 0;
     }
     if (stn) {
         uint8_t a[16];
@@ -714,6 +876,11 @@ void game_icon_tick(void) {
     if (memcmp(a, g_ours, 16) || memcmp(b, g_ours + ICON_BYTES / 2 + 512, 16)) wr(pix, g_ours, ICON_BYTES);
 }
 void game_icon_station(uint64_t st) { g_icon_st = st; }   // 0: our cover / icon again (game_icon_tick applies it)
+int game_icon_due(void) {                   // the station to show changed: once per change (not each 0.1 s on a failed icon)
+    static uint64_t last = 1; uint64_t k = g_wheel_seen ? last : g_icon_st;
+    if (k == last) return 0;
+    last = k; return 1;
+}
 
 void game_icon_set(const uint8_t *bc7) {
     g_ours_on = bc7 != NULL;
@@ -819,9 +986,12 @@ int game_station_now(char *station, size_t sn, char *title, size_t tn, char *art
     uint8_t on = 0;
     uint64_t st = game_tuned();
     if (!g_radio || rd(g_radio + R_ON, &on, 1) || !on || !st || st == g_station) return -1;
+    if (st != c_st) { c_st = st; game_station_name(st, c_name, sizeof c_name); c_id = 0; c_ti[0] = c_ar[0] = 0; }
     uint64_t t = station_track(st);
-    if (!t) return -1;
-    if (st != c_st) { c_st = st; game_station_name(st, c_name, sizeof c_name); c_id = 0; }
+    if (!t) {                                       // between two tracks: the station, its last song, no time
+        snprintf(station, sn, "%s", c_name); snprintf(title, tn, "%s", c_ti); snprintf(artist, an, "%s", c_ar);
+        *el_ms = -1; *len_ms = -1; return 0;
+    }
     uint32_t n = r32(t + 0xBC), ms = (uint32_t)(track_secs(t) * 1000.0), id = 1, from = 0, to = 0;
     uint64_t m = r64(t + 0xC0);
     if (n > 512) n = 0;
@@ -848,57 +1018,82 @@ int game_station_now(char *station, size_t sn, char *title, size_t tn, char *art
 // ---- TV mute: the stream decoder's Read wrapped ----
 // The mixer takes a stream's audio through the decoder's Read (vtable 0xA7959A0 +0x50 = 0x8790A20: copies samples
 // from the ring at the play position, returns the count; Advance at +0x58 then moves the play position). The vtable
-// slot goes to a cave that calls Read, then zeros what it copied when the decoder is in MUTE_LIST (16 pointers): the
+// slot goes to a cave that calls Read, then zeros what it copied when the decoder is one of its immediates: the
 // TV gets silence, the ring keeps the audio (the controller's copy reads it). One 8-byte write puts it in or out.
 #define DEC_VT_READ  0xA7959F0ull   // (game fact: decoder vtable 0xA7959A0 +0x50, the only reference to Read)
 #define DEC_READ     0x8790A20ull
-#define MUTE_CAVE    0x936B800ull   // page padding after the code segment (BLANK_CAVE's page)
-#define MUTE_LIST    (MUTE_CAVE - 0x80)   // 16 x u64 just before the code, in the same padding (the bss slack is other
-                                         // payloads' room: 0xEBC5500.., 0xEBC7000.. hold their data; someone's code starts at
-                                         // 0x936B880, right after ours); written with code_rw
-static const uint8_t MUTE_CODE[67] = {
-    0x53, 0x41, 0x54, 0x41, 0x55, 0x48, 0x89, 0xFB, 0x49, 0x89, 0xF4,   // push rbx, r12, r13; rbx = this; r12 = out
-    0xE8, 0, 0, 0, 0,                                                   // call Read
-    0x48, 0x8D, 0x0D, 0, 0, 0, 0,                                       // lea rcx, [MUTE_LIST]
-    0x41, 0xB8, 0x10, 0x00, 0x00, 0x00,                                 // mov r8d, 16
-    0x48, 0x39, 0x19, 0x74, 0x0B, 0x48, 0x83, 0xC1, 0x08, 0x41, 0xFF, 0xC8, 0x75, 0xF2, 0xEB, 0x10,   // this in the list?
-    0x41, 0x89, 0xC5, 0x4C, 0x89, 0xE7, 0x8D, 0x0C, 0x00, 0x31, 0xC0, 0xF3, 0xAA, 0x44, 0x89, 0xE8,   // zero 2 x count bytes
-    0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3 };                               // pop r13, r12, rbx; ret
+#define MUTE_ROOM    0xD0u          // the cave's block (phoned's code space). Code pages are execute-only: the cave must never READ from here
+#define MUTE_CAVE    cave_at(1, "fruitymusic.mute", MUTE_ROOM, DEC_READ)
+#define OLD_MUTE_CAVE 0x936B780ull  // (older builds: page padding after the code segment)
+#define MUTE_N       10             // (a list kept in this padding faulted the game, SYSTEM_XO_VIOLATION, 2026-12-10):
+                                    // the muted decoders are immediates in the cave's own instructions, rewritten in place
+// cave: push rbx/r12/r13; rbx = this; r12 = out; call Read; count <= 0: out; then per decoder "mov rcx, imm64; cmp rcx,
+// rbx; je Z" (10 x 15 bytes, Z in the middle so every je is rel8); Z zeros 2 x count bytes of out; pop; ret
+static uint8_t  g_mc[MUTE_ROOM]; static unsigned g_mc_n, g_mc_imm[MUTE_N];
+static void mute_build(void) {
+    uint8_t *c = g_mc; unsigned n = 0, jz[MUTE_N], jle, jskip, jout, z, c2, out;
+#define B(...) do { const uint8_t t_[] = { __VA_ARGS__ }; memcpy(c + n, t_, sizeof t_); n += sizeof t_; } while (0)
+    memset(g_mc, 0, sizeof g_mc);
+    B(0x53, 0x41, 0x54, 0x41, 0x55, 0x48, 0x89, 0xFB, 0x49, 0x89, 0xF4);           // push rbx, r12, r13; rbx = rdi; r12 = rsi
+    B(0xE8, 0, 0, 0, 0); { int32_t r = (int32_t)(DEC_READ - (MUTE_CAVE + n)); memcpy(c + n - 4, &r, 4); }   // call Read
+    B(0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0); jle = n;                                // test eax, eax; jle out (rel32)
+    for (int i = 0; i < MUTE_N; i++) {
+        if (i == MUTE_N / 2) {
+            B(0xEB, 0); jskip = n;                                                 // jmp C2
+            z = n;                                                                 // Z: mov r13d, eax; mov rdi, r12; lea ecx,
+            B(0x41, 0x89, 0xC5, 0x4C, 0x89, 0xE7, 0x8D, 0x0C, 0x00, 0x31, 0xC0, 0xF3, 0xAA, 0x44, 0x89, 0xE8);   // [rax+rax];
+            B(0xEB, 0); jout = n;                                                  // xor eax, eax; rep stosb; mov eax, r13d; jmp out
+            c2 = n;
+        }
+        B(0x48, 0xB9); g_mc_imm[i] = n; B(0, 0, 0, 0, 0, 0, 0, 0);                 // mov rcx, imm64
+        B(0x48, 0x39, 0xD9, 0x74, 0); jz[i] = n;                                   // cmp rcx, rbx; je Z
+    }
+    out = n;
+    B(0x41, 0x5D, 0x41, 0x5C, 0x5B, 0xC3);                                         // pop r13, r12, rbx; ret
+#undef B
+    { int32_t r = (int32_t)(out - jle); memcpy(c + jle - 4, &r, 4); }
+    c[jskip - 1] = (uint8_t)(int8_t)(c2 - jskip); c[jout - 1] = (uint8_t)(int8_t)(out - jout);
+    for (int i = 0; i < MUTE_N; i++) { int d = (int)z - (int)jz[i]; c[jz[i] - 1] = (uint8_t)(int8_t)d; if (d < -128 || d > 127) n = MUTE_ROOM + 1; }
+    g_mc_n = n;
+}
 static int g_mute_on;
+static uint64_t g_mute_have[MUTE_N], g_mute_cave;
 int game_mute_hook(int on) {        // 0 ok (in / out), -1 not done
     if (on && strchr(g_skip, 'm')) return -1;
     uint64_t cur = 0;
     if (code_rw(DEC_VT_READ, &cur, 8, 0)) { L("tv mute: vtable unreadable"); return -1; }
     if (!on) {
-        uint64_t z[16] = {0};
-        if (g_mute_on) code_rw(MUTE_LIST, z, sizeof z, 1);
-        if (cur == MUTE_CAVE) { uint64_t o = DEC_READ; if (code_rw(DEC_VT_READ, &o, 8, 1)) { L("tv mute: restore failed"); return -1; } }
-        if (g_mute_on) L("tv mute: hook out");
+        if (cur == g_mute_cave || cur == OLD_MUTE_CAVE) { uint64_t o = DEC_READ; if (code_rw(DEC_VT_READ, &o, 8, 1)) { L("tv mute: restore failed"); return -1; } }
+        if (g_mute_on) { uint64_t z[MUTE_N] = {0}; game_mute_write(z); L("tv mute: hook out"); }
         g_mute_on = 0;
         return 0;
     }
-    if (cur != DEC_READ && cur != MUTE_CAVE) { L("tv mute: Read slot holds %llx (someone else's): not hooked", (unsigned long long)cur); return -1; }
-    uint8_t c[sizeof MUTE_CODE], have[sizeof MUTE_CODE];
-    memcpy(c, MUTE_CODE, sizeof c);
-    int32_t r1 = (int32_t)(DEC_READ - (MUTE_CAVE + 16)), r2 = (int32_t)(MUTE_LIST - (MUTE_CAVE + 23));
-    memcpy(c + 12, &r1, 4); memcpy(c + 19, &r2, 4);
-    if (code_rw(MUTE_CAVE, have, sizeof have, 0)) { L("tv mute: cave area unreadable"); return -1; }
-    if (memcmp(have, c, sizeof c)) {                // not this code: free, or ours with another list address (an older build)
-        int ours = !memcmp(have, c, 19) && !memcmp(have + 23, c + 23, sizeof c - 23), zero = 1;
-        for (size_t i = 0; i < sizeof have; i++) if (have[i]) zero = 0;
-        if (!ours && !zero) { L("tv mute: cave area not free"); return -1; }
-        uint64_t lst[16];
-        if (code_rw(MUTE_LIST, lst, sizeof lst, 0)) { L("tv mute: list area unreadable"); return -1; }
-        for (int i = 0; i < 16; i++) if (lst[i]) { L("tv mute: list area not free"); return -1; }
-        if (code_rw(MUTE_CAVE, c, sizeof c, 1) || code_rw(MUTE_CAVE, have, sizeof have, 0) || memcmp(have, c, sizeof c)) { L("tv mute: cave write failed"); return -1; }
-    }
-    if (cur != MUTE_CAVE) { uint64_t n = MUTE_CAVE; if (code_rw(DEC_VT_READ, &n, 8, 1)) { L("tv mute: vtable write failed"); return -1; } }
+    uint64_t cave = MUTE_CAVE;
+    if (!cave) { L("tv mute: no code space: not hooked"); return -1; }
+    g_mute_cave = cave;
+    if (cur != DEC_READ && cur != cave && cur != OLD_MUTE_CAVE) { L("tv mute: Read slot holds %llx (someone else's): not hooked", (unsigned long long)cur); return -1; }
+    mute_build();
+    if (g_mc_n > MUTE_ROOM) { L("tv mute: cave too big (%u)", g_mc_n); return -1; }
+    uint8_t have[MUTE_ROOM];
+    if (code_rw(cave, have, sizeof have, 0)) { L("tv mute: cave area unreadable"); return -1; }
+    int ours = !memcmp(have, g_mc, g_mc_imm[0]);     // (ours: the same prologue; the decoders get rewritten)
+    if (!ours && !blk_free(have, sizeof have)) { L("tv mute: cave block holds something else"); return -1; }
+    if (code_rw(cave, g_mc, g_mc_n, 1) || code_rw(cave, have, g_mc_n, 0) || memcmp(have, g_mc, g_mc_n)) { L("tv mute: cave write failed"); return -1; }
+    memset(g_mute_have, 0, sizeof g_mute_have);
+    if (cur != cave) { uint64_t n = cave; if (code_rw(DEC_VT_READ, &n, 8, 1)) { L("tv mute: vtable write failed"); return -1; } }
     g_mute_on = 1;
-    L("tv mute: hook in (decoder Read -> cave %llx, list %llx)", (unsigned long long)MUTE_CAVE, (unsigned long long)MUTE_LIST);
+    L("tv mute: hook in (decoder Read -> cave %llx, %u bytes, %d decoders as immediates)", (unsigned long long)cave, g_mc_n, MUTE_N);
     return 0;
 }
-uint64_t game_mute_list_addr(void) { return g_mute_on ? MUTE_LIST : 0; }
-int game_mute_write(const uint64_t *list) { return g_mute_on ? code_rw(MUTE_LIST, (void *)list, 16 * 8, 1) : -1; }
+uint64_t game_mute_list_addr(void) { return g_mute_on ? g_mute_cave : 0; }   // (non-zero: the hook is in)
+int game_mute_write(const uint64_t *list) {   // the first MUTE_N of 16; each changed immediate written alone (a torn one
+    if (!g_mute_on && list[0]) return -1;     // mutes or misses one Read, nothing worse)
+    for (int i = 0; i < MUTE_N; i++) if (list[i] != g_mute_have[i]) {
+        if (code_rw(g_mute_cave + g_mc_imm[i], (void *)&list[i], 8, 1)) return -1;
+        g_mute_have[i] = list[i];
+    }
+    return 0;
+}
 void game_peek(uint64_t a, int n) {   // diagnostics: n x 32 bytes at a
     for (int i = 0; i < n; i++) {
         uint64_t q[4] = {0}; rd(a + i * 32ull, q, sizeof q);
@@ -980,8 +1175,15 @@ static uint64_t player_emitter(int foot, int log) {   // foot = 1: the on-foot e
     uint64_t E = ped_emitter(); uint8_t on = 0, inv = 0;
     if (E) rd(E + EM_ON, &on, 1);
     rd(g_radio + R_IN_VEH, &inv, 1);
-    if (E && (on || (foot && !(inv & 1)))) return E;
-    return (inv & 1) ? veh_emitter(log) : 0;
+    if (inv & 1) { uint64_t V = veh_emitter(log); if (V) return V; }   // in a vehicle: its radio (the on-foot one can be
+    if (E && (on || (foot && !(inv & 1)))) return E;                   // on too, pre-tuned: it follows, see game_prearm)
+    return 0;
+}
+uint64_t game_car_station(void) {   // in a vehicle: the station its radio wants (0: none / not known)
+    uint8_t inv = 0; if (!g_radio || rd(g_radio + R_IN_VEH, &inv, 1) || !(inv & 1)) return 0;
+    uint64_t V = veh_emitter(0); if (!V) return 0;
+    uint8_t on = 0; rd(V + EM_ON, &on, 1); if (!on) return 0;
+    uint64_t w = r64(V + EM_WANTED); return w ? w : r64(V + EM_PLAYING);
 }
 // write the top request of list l: 0 ok, 1 appended into spare room, < 0 failed
 static int req_top(uint64_t E, uint32_t l, const void *val, size_t vlen, uint32_t stride, int32_t prio) {
@@ -1036,7 +1238,7 @@ int game_stations(char *out, size_t n, int *cur) {
     for (uint32_t i = 0; i < w; i++) {
         static uint64_t c_st[64]; static char c_nm[64][48];   // a name lookup reads ~60 KB of the game: once per station
         if (c_st[i] != st[i]) {
-            if (st[i] == g_station) snprintf(c_nm[i], sizeof c_nm[i], "The Vault");
+            if (st[i] == g_station) snprintf(c_nm[i], sizeof c_nm[i], "%s", APP_NAME);
             else if (game_station_name(st[i], c_nm[i], sizeof c_nm[i])) snprintf(c_nm[i], sizeof c_nm[i], "Station %u", i + 1);
             c_st[i] = st[i];
         }
@@ -1052,6 +1254,46 @@ int game_stations(char *out, size_t n, int *cur) {
 // 0 ok (watched for 3 s in the log), < 0 failed.
 static int foot_request(uint64_t E, uint64_t st, int on);
 static int wheel_gate(int on);
+// The game's audio levels (Settings > Audio, 0..10): Media scales the radio (every station, car and on foot) and the
+// TV; Overall scales everything. The settings struct is what the menu shows and saves; the .bss copy (written by the
+// settings listener 0x2FAE7D0 on a change) is what the engine reads each frame: a write goes to both
+// (docs: scratch/radio-volume-re.md; checked live 2026-12-10: the Media slider moved both)
+#define SET_OBJ     0xEB6F510ull   // [[it]+8]: the settings object U ([[U]+0x50] == SET_VT50)
+#define SET_VT50    0x212B6B0ull
+#define U_OVERALL   0x834
+#define U_MEDIA     0x848
+#define LVL_MEDIA   0xB27A094ull
+#define LVL_OVERALL 0xB27A0A8ull   // (the listener's array: sfx, media, dialogue, music, ui, audio description, overall)
+static uint64_t settings_obj(void) {
+    uint64_t p = r64(SET_OBJ), u = p ? r64(p + 8) : 0, vt = u ? r64(u) : 0;
+    return vt && r64(vt + 0x50) == SET_VT50 ? u : 0;
+}
+int game_media(int *media, int *overall) {
+    uint64_t u = settings_obj(); if (!u) return -1;
+    uint32_t m = r32(u + U_MEDIA), o = r32(u + U_OVERALL);
+    if (m > 10 || o > 10) return -1;
+    *media = (int)m; *overall = (int)o; return 0;
+}
+int game_media_set(int v) {
+    if (v < 0) v = 0; if (v > 10) v = 10;
+    uint64_t u = settings_obj(); if (!u) return -1;
+    uint32_t m = r32(u + U_MEDIA), x = (uint32_t)v;
+    if (m > 10 || r32(LVL_MEDIA) != m) return -2;   // the listener has not copied the last change yet: not now
+    return wr(u + U_MEDIA, &x, 4) || wr(LVL_MEDIA, &x, 4) ? -3 : 0;
+}
+int game_overall_set(int v) {   // the game's Overall level (every sound: the TV and, through spk_volume, the controller)
+    if (v < 0) v = 0; if (v > 10) v = 10;
+    uint64_t u = settings_obj(); if (!u) return -1;
+    uint32_t o = r32(u + U_OVERALL), x = (uint32_t)v;
+    if (o > 10 || r32(LVL_OVERALL) != o) return -2;   // the listener has not copied the last change yet: not now
+    return wr(u + U_OVERALL, &x, 4) || wr(LVL_OVERALL, &x, 4) ? -3 : 0;
+}
+uint64_t game_wheel_station(int idx) {   // the wheel's station idx (0: none)
+    uint32_t w = g_radio ? r32(g_radio + R_WHEEL) : 0;
+    if (w < 1 || w > 64 || idx < 0 || (uint32_t)idx >= w) return 0;
+    return r64(g_radio + R_LIST + idx * 8ull);
+}
+int game_prearm(uint64_t st, int veh);
 int game_tune(int idx, int foot) {
     static uint64_t st[64];
     uint32_t w = g_radio ? r32(g_radio + R_WHEEL) : 0;
@@ -1109,42 +1351,53 @@ int game_foot_radio(int on) {
 // inserts (0x3649680 station, 0x3647A00 power: list in rdi, clear in sil, the entry by value at [rsp]; see the native
 // callers at 0x6ED1101 / 0x9793CE), so the game allocates them, on its own thread. Owner FOOT_OWNER replaces our earlier
 // entries; priority 11 beats the game's latched prio-10 off (no headphones item, 0x978F47).
-// Source: scratch/footcave/cave.s (assembled at FOOT_CAVE).
+// Source: scratch/caves/foot.s (position-independent; the imm64s 0x1111.. orig, 0x2222.. mailbox, 0x3333.. station
+// insert, 0x4444.. power insert are filled in by foot_code).
 #define FOOT_SLOT    (EM_PED_VT + 0x80)
 #define FOOT_ORIG    0x978E40ull
-#define FOOT_CAVE    0x936BC00ull      // page padding after the code segment (BLANK_CAVE's page; others use ..0x936B8FF)
-#define FOOT_MB      0xEBC6E80ull      // mailbox, bss slack after BLANK_VAR: {u64 E, u32 seq, u32 ack, station entry 0x18, power entry 0x14}
+#define FOOT_CAVE    cave_at(2, "fruitymusic.foot", 0xB0, 0)
+#define OLD_FOOT_CAVE 0x936BC00ull     // (older builds: page padding after the code segment)
+#define FOOT_MB      data_ptr(0x40)    // mailbox: {u64 E, u32 seq, u32 ack, station entry 0x18, power entry 0x14}
+#define FOOT_ST_INS  0x3649680ull
+#define FOOT_ON_INS  0x3647A00ull
 #define FOOT_OWNER   0x46460001u
 #define FOOT_PRIO    11
-static const uint8_t FOOT_CODE[] = { 0x53, 0x48, 0x89, 0xFB, 0xE8, 0x37, 0xD2, 0x60, 0xF7, 0x8B, 0x05, 0x79, 0xB2, 0x85, 0x05, 0x3B, 0x05, 0x77, 0xB2, 0x85, 0x05, 0x74, 0x7D, 0x48, 0x3B, 0x1D, 0x62, 0xB2, 0x85, 0x05, 0x75, 0x74, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0x05, 0x65, 0xB2, 0x85, 0x05, 0x48, 0x89, 0x04, 0x24, 0x48, 0x8B, 0x05, 0x62, 0xB2, 0x85, 0x05, 0x48, 0x89, 0x44, 0x24, 0x08, 0x48, 0x8B, 0x05, 0x5E, 0xB2, 0x85, 0x05, 0x48, 0x89, 0x44, 0x24, 0x10, 0x48, 0x8D, 0xBB, 0x90, 0x02, 0x00, 0x00, 0x31, 0xF6, 0xE8, 0x2B, 0xDA, 0x2D, 0xFA, 0x48, 0x8B, 0x05, 0x4C, 0xB2, 0x85, 0x05, 0x48, 0x89, 0x04, 0x24, 0x48, 0x8B, 0x05, 0x49, 0xB2, 0x85, 0x05, 0x48, 0x89, 0x44, 0x24, 0x08, 0x8B, 0x05, 0x46, 0xB2, 0x85, 0x05, 0x89, 0x44, 0x24, 0x10, 0x48, 0x8D, 0xBB, 0xB0, 0x02, 0x00, 0x00, 0x31, 0xF6, 0xE8, 0x7C, 0xBD, 0x2D, 0xFA, 0x48, 0x83, 0xC4, 0x20, 0x8B, 0x05, 0xFA, 0xB1, 0x85, 0x05, 0x89, 0x05, 0xF8, 0xB1, 0x85, 0x05, 0x5B, 0xC3 };
+static const uint8_t FOOT_TPL[] = { 0x53, 0x41, 0x54, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xFB, 0x48, 0xB8, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0xFF, 0xD0, 0x49, 0xBC, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x41, 0x8B, 0x44, 0x24, 0x08, 0x41, 0x3B, 0x44, 0x24, 0x0C, 0x74, 0x73, 0x49, 0x3B, 0x1C, 0x24, 0x75, 0x6D, 0x49, 0x8B, 0x44, 0x24, 0x10, 0x48, 0x89, 0x04, 0x24, 0x49, 0x8B, 0x44, 0x24, 0x18, 0x48, 0x89, 0x44, 0x24, 0x08, 0x49, 0x8B, 0x44, 0x24, 0x20, 0x48, 0x89, 0x44, 0x24, 0x10, 0x48, 0x8D, 0xBB, 0x90, 0x02, 0x00, 0x00, 0x31, 0xF6, 0x48, 0xB8, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0xFF, 0xD0, 0x49, 0x8B, 0x44, 0x24, 0x28, 0x48, 0x89, 0x04, 0x24, 0x49, 0x8B, 0x44, 0x24, 0x30, 0x48, 0x89, 0x44, 0x24, 0x08, 0x41, 0x8B, 0x44, 0x24, 0x38, 0x89, 0x44, 0x24, 0x10, 0x48, 0x8D, 0xBB, 0xB0, 0x02, 0x00, 0x00, 0x31, 0xF6, 0x48, 0xB8, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0xFF, 0xD0, 0x41, 0x8B, 0x44, 0x24, 0x08, 0x41, 0x89, 0x44, 0x24, 0x0C, 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5C, 0x5B, 0xC3 };
+static void foot_code(uint8_t *c, uint64_t mb) {
+    memcpy(c, FOOT_TPL, sizeof FOOT_TPL);
+    const uint64_t magic[4] = { 0x1111111111111111ull, 0x2222222222222222ull, 0x3333333333333333ull, 0x4444444444444444ull },
+                   val[4] = { FOOT_ORIG, mb, FOOT_ST_INS, FOOT_ON_INS };
+    for (size_t i = 0; i + 8 <= sizeof FOOT_TPL; i++)
+        for (int k = 0; k < 4; k++) if (!memcmp(c + i, &magic[k], 8)) memcpy(c + i, &val[k], 8);
+}
 static int g_foot_in;
 static uint32_t g_foot_seq;
+static uint64_t g_foot_cave;
 static int foot_hook(void) {             // 0 in
     if (g_foot_in) return 0;
-    uint64_t cur = 0;
+    uint64_t cave = FOOT_CAVE, mb = FOOT_MB, cur = 0;
+    if (!cave || !mb) { L("foot radio: no code / data space"); return -1; }
     if (code_rw(FOOT_SLOT, &cur, 8, 0)) { L("foot radio: vtable unreadable"); return -1; }
-    if (cur != FOOT_ORIG && cur != FOOT_CAVE) { L("foot radio: slot holds %llx (not the game's): not hooked", (unsigned long long)cur); return -1; }
-    uint8_t have[sizeof FOOT_CODE];
-    if (code_rw(FOOT_CAVE, have, sizeof have, 0)) { L("foot radio: cave area unreadable"); return -1; }
-    if (memcmp(have, FOOT_CODE, sizeof have)) {
-        for (size_t i = 0; i < sizeof have; i++) if (have[i]) { L("foot radio: cave area not free"); return -1; }
-        uint8_t mb[0x40];
-        if (rd(FOOT_MB, mb, sizeof mb)) { L("foot radio: mailbox unreadable"); return -1; }
-        for (size_t i = 0; i < sizeof mb; i++) if (mb[i]) { L("foot radio: mailbox area not free"); return -1; }
-        if (code_rw(FOOT_CAVE, (void *)FOOT_CODE, sizeof FOOT_CODE, 1) || code_rw(FOOT_CAVE, have, sizeof have, 0) || memcmp(have, FOOT_CODE, sizeof have)) {
+    if (cur != FOOT_ORIG && cur != cave && cur != OLD_FOOT_CAVE) { L("foot radio: slot holds %llx (not the game's): not hooked", (unsigned long long)cur); return -1; }
+    uint8_t code[sizeof FOOT_TPL], have[sizeof FOOT_TPL];
+    foot_code(code, mb);
+    if (code_rw(cave, have, sizeof have, 0)) { L("foot radio: cave block unreadable"); return -1; }
+    if (memcmp(have, code, sizeof have)) {
+        if (!blk_free(have, sizeof have)) { L("foot radio: cave block holds something else"); return -1; }
+        if (code_rw(cave, code, sizeof code, 1) || code_rw(cave, have, sizeof have, 0) || memcmp(have, code, sizeof have)) {
             L("foot radio: cave write failed"); return -1; }
-    } else {
-        uint32_t sa[2]; if (!rd(FOOT_MB + 8, sa, 8)) g_foot_seq = sa[0] > sa[1] ? sa[0] : sa[1];   // an earlier run's
     }
-    if (cur != FOOT_CAVE) { uint64_t n = FOOT_CAVE; if (code_rw(FOOT_SLOT, &n, 8, 1)) { L("foot radio: vtable write failed"); return -1; } }
-    g_foot_in = 1;
-    L("foot radio: helper in (slot %llx -> %llx, mailbox %llx)", (unsigned long long)FOOT_SLOT, (unsigned long long)FOOT_CAVE, (unsigned long long)FOOT_MB);
+    uint32_t sa[2]; if (!rd(mb + 8, sa, 8)) g_foot_seq = sa[0] > sa[1] ? sa[0] : sa[1];   // an earlier run's (same block)
+    if (cur != cave) { if (code_rw(FOOT_SLOT, &cave, 8, 1)) { L("foot radio: vtable write failed"); return -1; } }
+    g_foot_in = 1; g_foot_cave = cave;
+    L("foot radio: helper in (slot %llx -> %llx, mailbox %llx%s)", (unsigned long long)FOOT_SLOT, (unsigned long long)cave, (unsigned long long)mb,
+      cur == OLD_FOOT_CAVE ? ", an older build's helper replaced" : "");
     return 0;
 }
 static void foot_unhook(void) {
     uint64_t cur = 0;
     if (!g_foot_in || code_rw(FOOT_SLOT, &cur, 8, 0)) return;
-    if (cur == FOOT_CAVE) { uint64_t o = FOOT_ORIG; code_rw(FOOT_SLOT, &o, 8, 1); }
+    if (cur == g_foot_cave || cur == OLD_FOOT_CAVE) { uint64_t o = FOOT_ORIG; code_rw(FOOT_SLOT, &o, 8, 1); }
     g_foot_in = 0;
     L("foot radio: helper out");
 }
@@ -1166,33 +1419,65 @@ static int foot_request(uint64_t E, uint64_t st, int on) {
 // ---- the on-foot station wheel without headphones ----
 // The engine's action builder 0x637E6D0 adds the on-foot radio actions (0x585C293B wheel: hold d-pad left
 // INPUT_PLAYER_MENU; 0x07C46049 on/off; 0xE6C15332 next station) only when the local ped's component 7 holds
-// HeadphoneType = standard (0x6381060 / 0x638109D). The 36-byte guard after the component lookup is replaced in place
-// with the same checks plus our flag: flag set -> straight to the three adds (0x63810A7); flag 0 -> the original
-// exits and the native lookup with the same rax/edx. Notes: scratch/wheel-gate-re.md.
+// HeadphoneType = standard (0x6381060 / 0x638109D). The 36-byte guard after the component lookup starts with a jmp to
+// a cave (phoned's code space) with the same checks plus our flag (data space): flag set -> straight to the three adds
+// (0x63810A7); flag 0 -> the original exits and the native lookup with the same rax/edx (0x638108A), else on after
+// the guard. rax, rdx and the flags are as the original leaves them; rcx is saved below the red zone.
+// Notes: scratch/wheel-gate-re.md. Older builds rewrote the 36 bytes in place (WG_OLD: their flag at a fixed place).
 #define WG_SITE      0x6380FFEull
-#define WG_FLAG      (FOOT_MB + 0x3C)  // u8, first byte after the mailbox's power entry
+#define WG_FLAG      data_ptr(0x7C)    // u8, the first byte after the mailbox's power entry
+#define WG_ADDS      0x63810A7ull
+#define WG_NATIVE    0x638108Aull
+#define WG_CAVE      cave_at(3, "fruitymusic.wgate", 0x50, WG_SITE)
 static const uint8_t WG_ORIG[36] = {
     0x48, 0x85, 0xC0, 0x0F, 0x84, 0xEC, 0x00, 0x00, 0x00,            // test rax, rax; je 0x63810F3
     0x83, 0xB8, 0x54, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x84, 0xDF, 0x00, 0x00, 0x00,   // cmp [rax+0x154], 0; je
     0x8B, 0x90, 0xD0, 0x02, 0x00, 0x00, 0x85, 0xD2, 0x0F, 0x84, 0xD1, 0x00, 0x00, 0x00 };  // edx = [rax+0x2D0]; je
-static const uint8_t WG_NEW[36] = {
-    0x80, 0x3D, 0xB7, 0x5E, 0x84, 0x08, 0x00,                        // cmp byte [WG_FLAG], 0
+static const uint8_t WG_OLD[36] = {
+    0x80, 0x3D, 0xB7, 0x5E, 0x84, 0x08, 0x00,                        // cmp byte [0xEBC6EBC], 0
     0x0F, 0x85, 0x9C, 0x00, 0x00, 0x00,                              // jne 0x63810A7 (the three adds)
     0x31, 0xD2, 0x48, 0x85, 0xC0, 0x74, 0x78,                        // xor edx, edx; test rax, rax; je 0x638108A
     0x39, 0x90, 0x54, 0x01, 0x00, 0x00, 0x74, 0x70,                  // cmp [rax+0x154], edx; je 0x638108A
     0x0B, 0x90, 0xD0, 0x02, 0x00, 0x00, 0x74, 0x68 };                // or edx, [rax+0x2D0]; je 0x638108A
+static unsigned wg_code(uint8_t *c, uint64_t cave, uint64_t flag) {
+    unsigned n = 0;
+#define B(...) do { const uint8_t t_[] = { __VA_ARGS__ }; memcpy(c + n, t_, sizeof t_); n += sizeof t_; } while (0)
+#define REL(to) do { int32_t r_ = (int32_t)((int64_t)(to) - (int64_t)(cave + n + 4)); memcpy(c + n, &r_, 4); n += 4; } while (0)
+    B(0x48, 0x8D, 0x64, 0x24, 0x80);                     // lea rsp, [rsp - 0x80] (past the red zone; no flags)
+    B(0x51, 0x48, 0xB9); memcpy(c + n, &flag, 8); n += 8; // push rcx; mov rcx, imm64 flag
+    B(0x80, 0x39, 0x00, 0x59);                           // cmp byte [rcx], 0; pop rcx
+    B(0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00);   // lea rsp, [rsp + 0x80]
+    B(0x0F, 0x85); REL(WG_ADDS);                         // jne adds
+    B(0x31, 0xD2, 0x48, 0x85, 0xC0, 0x0F, 0x84); REL(WG_NATIVE);           // xor edx, edx; test rax, rax; je native
+    B(0x39, 0x90, 0x54, 0x01, 0x00, 0x00, 0x0F, 0x84); REL(WG_NATIVE);     // cmp [rax+0x154], edx; je native
+    B(0x0B, 0x90, 0xD0, 0x02, 0x00, 0x00, 0x0F, 0x84); REL(WG_NATIVE);     // or edx, [rax+0x2D0]; je native
+    B(0xE9); REL(WG_SITE + 36);                          // on after the guard
+#undef B
+#undef REL
+    return n;
+}
 static int g_wg_in;
-static int wheel_gate(int on) {               // 0 ok; the guard stays in (with the flag 0 it is the original)
+static uint8_t g_wg_jmp[5];
+static int wheel_gate(int on) {               // 0 ok; the jmp stays in (with the flag 0 the cave is the original)
     uint8_t f = on ? 1 : 0;
-    if (!on) { wr(WG_FLAG, &f, 1); if (g_wg_in) L("foot wheel: off"); return 0; }
+    if (!on) { if (g_wg_in) { wr(WG_FLAG, &f, 1); L("foot wheel: off"); } return 0; }
     if (!g_wg_in) {
-        uint8_t cur[36];
-        if (code_rw(WG_SITE, cur, sizeof cur, 0)) { L("foot wheel: site unreadable"); return -1; }
-        if (!memcmp(cur, WG_ORIG, sizeof cur)) {
-            if (wr(WG_FLAG, &f, 1) || code_rw(WG_SITE, (void *)WG_NEW, sizeof WG_NEW, 1) ||
-                code_rw(WG_SITE, cur, sizeof cur, 0) || memcmp(cur, WG_NEW, sizeof cur)) { L("foot wheel: guard write failed"); return -1; }
-            L("foot wheel: guard in (%llx)", (unsigned long long)WG_SITE);
-        } else if (memcmp(cur, WG_NEW, sizeof cur)) { L("foot wheel: unexpected bytes at %llx: not changed", (unsigned long long)WG_SITE); return -1; }
+        uint64_t cave = WG_CAVE, flag = WG_FLAG;
+        if (!cave || !flag) { L("foot wheel: no code / data space"); return -1; }
+        uint8_t code[0x50], have[0x50], cur[36];
+        unsigned n = wg_code(code, cave, flag);
+        int32_t r = (int32_t)(cave - (WG_SITE + 5)); g_wg_jmp[0] = 0xE9; memcpy(g_wg_jmp + 1, &r, 4);
+        if (code_rw(WG_SITE, cur, sizeof cur, 0) || code_rw(cave, have, sizeof have, 0)) { L("foot wheel: site / cave unreadable"); return -1; }
+        int orig = !memcmp(cur, WG_ORIG, sizeof cur), old = !memcmp(cur, WG_OLD, sizeof cur),
+            ours = !memcmp(cur, g_wg_jmp, 5) && (!memcmp(cur + 5, WG_ORIG + 5, 31) || !memcmp(cur + 5, WG_OLD + 5, 31));
+        if (!orig && !old && !ours) { L("foot wheel: unexpected bytes at %llx: not changed", (unsigned long long)WG_SITE); return -1; }
+        if (memcmp(have, code, n)) {
+            if (!blk_free(have, sizeof have)) { L("foot wheel: cave block holds something else"); return -1; }
+            if (code_rw(cave, code, n, 1) || code_rw(cave, have, n, 0) || memcmp(have, code, n)) { L("foot wheel: cave write failed"); return -1; }
+        }
+        if (wr(flag, &f, 1)) return -1;
+        if (!ours && (code_rw(WG_SITE, g_wg_jmp, 5, 1) || code_rw(WG_SITE, cur, 5, 0) || memcmp(cur, g_wg_jmp, 5))) { L("foot wheel: site write failed"); return -1; }
+        L("foot wheel: guard in (%llx -> cave %llx%s)", (unsigned long long)WG_SITE, (unsigned long long)cave, old ? ", an older build's guard replaced" : "");
         g_wg_in = 1;
     }
     if (wr(WG_FLAG, &f, 1)) return -1;
@@ -1203,7 +1488,10 @@ static void wheel_gate_out(void) {
     uint8_t z = 0, cur[36];
     if (!g_wg_in) return;
     wr(WG_FLAG, &z, 1);
-    if (!code_rw(WG_SITE, cur, sizeof cur, 0) && !memcmp(cur, WG_NEW, sizeof cur)) code_rw(WG_SITE, (void *)WG_ORIG, sizeof WG_ORIG, 1);
+    if (!code_rw(WG_SITE, cur, sizeof cur, 0) && !memcmp(cur, g_wg_jmp, 5)) {
+        if (!memcmp(cur + 5, WG_ORIG + 5, 31)) code_rw(WG_SITE, (void *)WG_ORIG, 5, 1);   // the jmp out: the original again
+        else code_rw(WG_SITE, (void *)WG_ORIG, sizeof WG_ORIG, 1);                         // (after an older build's guard)
+    }
     g_wg_in = 0;
     L("foot wheel: guard out");
 }
@@ -1230,4 +1518,147 @@ int game_native(uint64_t fn, int argc, const uint64_t *args, uint64_t ret[3]) {
     uint32_t zero = 0;
     if (r32(NC_REQ) == 1) wr(NC_REQ, &zero, 4);   // never picked up: withdraw it
     return -4;
+}
+
+// ---- getting in / out: the radio you get to plays the station the one you left played ----
+// veh = 1: the vehicle's radio (on, tuned to st); 0: the on-foot radio (through the helper). 0 ok, < 0 not done.
+int game_follow(uint64_t st, int veh) {
+    if (!st || !g_radio) return -1;
+    uint64_t E = veh ? veh_emitter(0) : ped_emitter();
+    if (!E) return -2;
+    if (!veh) { int r = foot_request(E, st, 1); if (r == 0) wheel_gate(1); return r < 0 ? -3 : 0; }
+    if (r64(E) != EM_VEH_VT) return -4;
+    uint32_t v = 1;
+    int ro = req_top(E, EM_ON_LIST, &v, 4, 0x14, 4), rs = req_top(E, EM_ST_LIST, &st, 8, 0x18, 4);
+    return ro < 0 || rs < 0 ? -3 : 0;
+}
+
+// On foot: a station picked on the game's own wheel (headphones) is the game's request beside ours; ours (priority 11,
+// above the no-headphones off) would keep winning, so a game station request newer than ours is taken over as ours.
+// 1 taken over, 0 nothing newer, < 0 not readable.
+int game_foot_adopt(void) {
+    uint8_t inv = 0;
+    if (!g_radio || rd(g_radio + R_IN_VEH, &inv, 1) || (inv & 1)) return -1;   // (ours in the list: the helper is in)
+    uint64_t E = ped_emitter(); if (!E) return -1;
+    struct { uint32_t cap, count; uint64_t data; } h;
+    if (rd(E + EM_ST_LIST, &h, sizeof h) || !h.data || !h.count || h.count > 8) return -1;
+    struct { uint64_t st; uint32_t t, owner; int32_t prio; uint8_t a, b; uint16_t pad; } e[8];
+    if (rd(h.data, e, h.count * 0x18ull)) return -1;
+    int ours = -1, nw = -1;
+    for (uint32_t i = 0; i < h.count; i++) if (e[i].owner == FOOT_OWNER) ours = (int)i;
+    if (ours < 0) return 0;
+    for (uint32_t i = 0; i < h.count; i++)
+        if ((int)i != ours && e[i].st && e[i].st != e[ours].st && (int32_t)(e[i].t - e[ours].t) > 0 && (nw < 0 || (int32_t)(e[i].t - e[nw].t) > 0)) nw = (int)i;
+    if (nw < 0) return 0;
+    L("foot radio: the game's wheel picked %llx (owner %x): taken over", (unsigned long long)e[nw].st, e[nw].owner);
+    return foot_request(E, e[nw].st, 1) == 0 ? 1 : -2;
+}
+
+// The radio you are not using, pre-tuned to the station the one you use plays, so getting in / out starts on it at once
+// (no blip of the other radio's own station, no retune gap). In a vehicle: the on-foot radio gets our request (on, st)
+// without waiting: it is applied on its first update (the on-foot radio is not updated in a vehicle: it is when you are
+// out). On foot: the player's vehicle (the last one; R_VEH) gets its station list's top entry (its power is left alone:
+// a parked car stays as it is). 1 written, 0 already there, < 0 not done.
+int game_prearm(uint64_t st, int veh) {
+    static uint64_t ped_E, ped_st, veh_E, veh_st; static int ped_bad;
+    if (!st || !g_radio) return -1;
+    if (veh) {
+        uint64_t E = ped_emitter();
+        if (!E || ped_bad || foot_hook()) return -2;
+        if (E == ped_E && st == ped_st) return 0;
+        uint32_t sa[2]; if (rd(FOOT_MB + 8, sa, 8)) return -3;
+        if (sa[0] != sa[1] && E == ped_E) {   // an earlier one outstanding (the on-foot radio is not updated in a vehicle):
+            struct { uint64_t st; uint32_t t, owner; int32_t prio; uint8_t a, b; uint16_t pad; } se = { st, 0xFFFFFFFFu, FOOT_OWNER, FOOT_PRIO, 0, 0, 0 };
+            if (wr(FOOT_MB + 0x10, &se, 0x18)) return -3;   // its station replaced in place (not read while not updated)
+            if (r32(FOOT_MB + 0xC) == sa[0]) { ped_E = 0; return -4; }   // picked up meanwhile: post anew next time
+        } else {
+            struct { uint64_t st; uint32_t t, owner; int32_t prio; uint8_t a, b; uint16_t pad; } se = { st, 0xFFFFFFFFu, FOOT_OWNER, FOOT_PRIO, 0, 0, 0 };
+            struct { uint32_t v, t, owner; int32_t prio; uint8_t a, b; uint16_t pad; } pe = { 1u, 0xFFFFFFFFu, FOOT_OWNER, FOOT_PRIO, 0, 0, 0 };
+            uint32_t seq = ++g_foot_seq;
+            if (wr(FOOT_MB, &E, 8) || wr(FOOT_MB + 0x10, &se, 0x18) || wr(FOOT_MB + 0x28, &pe, 0x14) || wr(FOOT_MB + 8, &seq, 4)) { ped_bad = 1; return -3; }
+        }
+        ped_E = E; ped_st = st;
+        L("prearm: on-foot radio -> %llx (applied when you get out)", (unsigned long long)st);
+        return 1;
+    }
+    ped_E = 0;   // on foot: the next vehicle stint posts afresh
+    uint64_t E = veh_emitter(0);
+    if (!E || r64(E) != EM_VEH_VT) return -2;
+    struct { uint32_t cap, count; uint64_t data; } h;
+    if (rd(E + EM_ST_LIST, &h, sizeof h) || !h.data) return -3;
+    uint64_t top = h.count ? r64(h.data) : 0;
+    if (top == st) { veh_E = E; veh_st = st; return 0; }
+    if (E == veh_E && st == veh_st) return 0;   // written once; the game put its own back: leave it (getting in follows)
+    int r = req_top(E, EM_ST_LIST, &st, 8, 0x18, 4);
+    veh_E = E; veh_st = st;
+    L("prearm: vehicle radio %llx -> %llx (%d)", (unsigned long long)E, (unsigned long long)st, r);
+    return r < 0 ? r : 1;
+}
+
+int game_car_power(int on) {   // the player's vehicle's radio on / off (its power request's top entry)
+    uint64_t V = veh_emitter(0);
+    if (!V || r64(V) != EM_VEH_VT) return -2;
+    uint32_t v = on ? 1 : 2;
+    return req_top(V, EM_ON_LIST, &v, 4, 0x14, 4) < 0 ? -3 : 0;
+}
+
+// ---- the wheel's icons loaded without the wheel (scratch/icon-load-re.md) ----
+// The game streams an icon in only while something holds it (the wheel does while open). A cave runs the request the
+// game's own script native makes, 0x1BAC2F0(keys, n, 3, 8, 0), through the native-call block: args[0] = n, args[1..n]
+// = keys (copied by the game before it returns), ret[0] = the request entry (0: failed). Never released: the icons
+// stay in for the session (~2 MB). Once per run: re-requesting would leak entries.
+#define ICONREQ_CAVE cave_at(4, "fruitymusic.iconreq", 0x30, 0)   // (phoned's code space; absolute call: any address)
+static const uint8_t ICONREQ_CODE[47] = {   // push rbx; rbx = ctx; rax = [ctx] (args); esi = n; rdi = keys; edx 3; ecx 8; r8d 0;
+    0x53, 0x48, 0x89, 0xFB, 0x48, 0x8B, 0x07, 0x8B, 0x30, 0x48, 0x8D, 0x78, 0x08,   // call 0x1BAC2F0; [[ctx+8]] = rax; pop; ret
+    0xBA, 0x03, 0x00, 0x00, 0x00, 0xB9, 0x08, 0x00, 0x00, 0x00, 0x45, 0x31, 0xC0,
+    0x48, 0xB8, 0xF0, 0xC2, 0xBA, 0x01, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xD0,
+    0x48, 0x8B, 0x4B, 0x08, 0x48, 0x89, 0x01, 0x5B, 0xC3 };
+static int g_iconreq_done; static uint64_t g_iconreq_entry[2];
+static int iconreq_cave(void) {
+    uint8_t have[sizeof ICONREQ_CODE]; uint64_t cave = ICONREQ_CAVE;
+    if (!cave || code_rw(cave, have, sizeof have, 0)) return -1;
+    if (!memcmp(have, ICONREQ_CODE, sizeof have)) return 0;
+    if (!blk_free(have, sizeof have)) { L("icons: cave block holds something else"); return -1; }
+    if (code_rw(cave, (void *)ICONREQ_CODE, sizeof ICONREQ_CODE, 1) || code_rw(cave, have, sizeof have, 0) ||
+        memcmp(have, ICONREQ_CODE, sizeof have)) { L("icons: cave write failed"); return -1; }
+    return 0;
+}
+void game_icon_stat(void) {   // diagnostics: each wheel row's icon (key, slot, texture, pixels) and our requests
+    uint64_t rows = g_radio ? r64(g_radio + R_UI_ROWS) : 0; uint16_t c = g_radio ? r16(g_radio + R_UI_COUNT) : 0;
+    int in = 0;
+    for (uint16_t i = 0; rows && i < c && i < 64; i++) {
+        uint64_t k = r64(rows + i * 0x18ull + 8), o = icon_obj(k), t = icon_texture(k);
+        uint16_t sl = o ? r16(o + 6) : 0; if (t && r64(t + 0x18)) in++;
+        L("icons: row %2u %08x key %016llx obj %llx slot %u tex %llx px %llx", i, r32(rows + i * 0x18ull), (unsigned long long)k,
+          (unsigned long long)o, sl, (unsigned long long)t, (unsigned long long)(t ? r64(t + 0x18) : 0));
+    }
+    for (int j = 0; j < 2; j++) if (g_iconreq_entry[j])
+        L("icons: request %d entry %llx: +0 %016llx ready %u", j, (unsigned long long)g_iconreq_entry[j],
+          (unsigned long long)r64(g_iconreq_entry[j]), (unsigned)(r32(g_iconreq_entry[j] + 0xC) >> 8) & 1);
+    L("icons: %d of %u in", in, c);
+}
+int game_icon_load(void) {   // request every wheel row's icon, once per run: 0 done (or already), < 0 not done
+    if (g_iconreq_done) return 0;
+    if (strchr(g_skip, 'L')) return -1;
+    uint64_t rows = g_radio ? r64(g_radio + R_UI_ROWS) : 0; uint16_t c = g_radio ? r16(g_radio + R_UI_COUNT) : 0;
+    if (!rows || !c || c > 64) return -1;
+    uint64_t keys[64]; int n = 0, out = 0;
+    for (uint16_t i = 0; i < c; i++) {
+        uint64_t k = r64(rows + i * 0x18ull + 8); uint8_t f = 0; uint64_t t = icon_texture_f(k, &f);
+        if (!(t && r64(t + 0x18))) out++;
+        if (k && icon_obj(k)) keys[n++] = k;   // (known to the catalog)
+    }
+    if (!out) { g_iconreq_done = 1; L("icons: all %u in already (an earlier request holds them)", c); return 0; }
+    if (!n || iconreq_cave()) return -1;
+    g_iconreq_done = 1;   // (from here on never again this run, whatever happens: no request loops)
+    for (int b = 0, j = 0; b < n && j < 2; b += 15, j++) {
+        uint64_t a[16], ret[3] = {0}; int m = n - b < 15 ? n - b : 15;
+        a[0] = (uint64_t)m; memcpy(a + 1, keys + b, 8ull * m);
+        int r = game_native(ICONREQ_CAVE, m + 1, a, ret);
+        g_iconreq_entry[j] = r ? 0 : ret[0];
+        L("icons: requested %d icons (%d..%d): %s, entry %llx", m, b, b + m - 1, r ? "native call failed" : ret[0] ? "ok" : "refused",
+          (unsigned long long)g_iconreq_entry[j]);
+        if (r || !ret[0]) return -2;
+    }
+    return 0;
 }

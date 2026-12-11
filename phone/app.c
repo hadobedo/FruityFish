@@ -24,8 +24,9 @@ enum { P_NOW, P_LIBRARY, P_UPNEXT, P_RADIO, P_SETTINGS, P_SOURCES, P_ARTISTS, P_
        P_ARTALBUM, NPAGE };   // layout.py pages (all there: page n = index n, as PHONE_EV_PAGE and phone_page count)
 #define BROWSING(p) ((p) == P_ARTISTS || (p) == P_ALBUMS || (p) == P_SONGS || (p) == P_ARTIST || (p) == P_ALBUM || (p) == P_ARTALBUM)
 #define ALBUMPAGE(p) ((p) == P_ALBUM || (p) == P_ARTALBUM)
-// a row is two lines: the title (text 2, white), then the artist (text 3, grey, a label under the first). The cuts keep
-// a page under the 511 bytes of a text: 7 x (48 + 10 of line breaks) + the range line, 7 x (40 + 10)
+// a row is three lines (layout.py ROW_H): the title (text 2, white), the artist (text 3, grey, a label over the same
+// rows), a blank line; text 5 on the right: a track's length / > for a page. A page stays under the 511 bytes of a
+// text: 7 x (48 + 15 of line breaks) + the range line, 7 x (40 + 15)
 #define TITLE_CHARS 24
 #define TITLE_BYTES 48
 #define ARTIST_CHARS 24
@@ -61,17 +62,20 @@ static void split(const char *s, char *artist, char *title, size_t n) {   // "Ar
 }
 
 // the speaker settings (Settings page): the radio's "spk" reply "foot <0|1> out <tv|pad|both> padcar <0|1> vol <n> sync <ms> svc <0|1>"
+static int g_media = -1;   // the game's Media level (0..10: the Volume pill), -1 unknown (the on-foot volume then)
+static int g_split, g_mf = -1, g_mc = -1, g_veh, g_overall = -1, g_padv = -1, g_psvc;   // g_padv: the controller's level (Settings), g_psvc: the service can set it   // separate on-foot / vehicle levels (Settings): on, each
+                                                                    // (0..10, -1 not yet); in a vehicle; the game's Overall
 static int g_foot = 1, g_padcar, g_sync, g_pocket, g_vol = 60, g_mode, g_radio = -1;
 static char g_delay_tx[32] = " ", g_status[160] = " ", g_station[64], g_footout[32] = " ";   // texts shown per page (page_texts)
 static int g_idle;   // the radio holds our track (another station, radio off, the pause menu)
 static int g_page; static char g_out[8] = "tv";
 static void speaker_poll(void) {
-    char r[200], out[8] = "", tx[96]; int foot, padcar, vol, sync, svc = 0, lead = 0, pocket = 0, mode = 0, radio = -1;
-    if (radio_cmd("spk", r, sizeof r) || sscanf(r, "foot %d out %7s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d",
-                                                &foot, out, &padcar, &vol, &sync, &svc, &lead, &pocket, &mode, &radio) < 5) {
+    char r[256], out[8] = "", tx[96]; int foot, padcar, vol, sync, svc = 0, lead = 0, pocket = 0, mode = 0, radio = -1, veh = 0, media = -1, split = 0, mf = -1, mc = -1, overall = -1, padv = -1, psvc = 0;
+    if (radio_cmd("spk", r, sizeof r) || sscanf(r, "foot %d out %7s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d",
+                                                &foot, out, &padcar, &vol, &sync, &svc, &lead, &pocket, &mode, &radio, &veh, &media, &split, &mf, &mc, &overall, &padv, &psvc) < 5) {
         snprintf(g_footout, sizeof g_footout, "Radio not running"); snprintf(g_delay_tx, sizeof g_delay_tx, " "); snprintf(g_status, sizeof g_status, " "); return;
     }
-    g_foot = foot; g_padcar = padcar; g_sync = sync; g_pocket = pocket; g_vol = vol; g_mode = mode; g_radio = radio;
+    g_foot = foot; g_padcar = padcar; g_sync = sync; g_pocket = pocket; g_vol = vol; g_mode = mode; g_radio = radio; g_media = media; g_split = split; g_mf = mf; g_mc = mc; g_veh = veh; g_overall = overall; g_padv = padv; g_psvc = psvc;
     snprintf(g_out, sizeof g_out, "%s", out);
     snprintf(g_footout, sizeof g_footout, "%s", !foot ? "Off" : !strcmp(out, "both") ? "TV + Controller" : !strcmp(out, "pad") ? "Controller" : "TV");
     if (sync < 0) snprintf(g_delay_tx, sizeof g_delay_tx, "%d ms", -sync);
@@ -79,8 +83,8 @@ static void speaker_poll(void) {
     else snprintf(g_delay_tx, sizeof g_delay_tx, "Off");
     // the status line (Now Playing): where the radio plays and through what
     const char *fo = !strcmp(out, "both") ? "TV + Controller" : !strcmp(out, "pad") ? "Controller" : "TV";
-    if (g_station[0]) snprintf(g_status, sizeof g_status, "Game radio \xc2\xb7 %s \xc2\xb7 %s", g_station,
-                               padcar == 2 ? "Controller" : padcar ? "TV + Controller" : "TV");
+    if (g_station[0]) snprintf(g_status, sizeof g_status, "%s \xc2\xb7 %s", veh ? "In a vehicle" : "On foot",   // (the station: the pill)
+                               veh ? (padcar == 2 ? "Controller" : padcar ? "TV + Controller" : "TV") : !foot ? "TV" : fo);
     else if (mode == 1) snprintf(g_status, sizeof g_status, "On foot \xc2\xb7 %s", fo);
     else if (mode == 2 || (radio == 1 && !g_idle)) snprintf(g_status, sizeof g_status, "In a vehicle \xc2\xb7 %s",
                                                              padcar == 2 ? "Controller" : padcar ? "TV + Controller" : "TV");
@@ -104,13 +108,39 @@ static void src_summary(char *sv, size_t n) {   // "Jellyfin 2397 · Plex 4 · L
     }
     if (!sv[0]) snprintf(sv, n, "No music yet: choose a source");
 }
+static void cut(char *d, const char *s, size_t chars, size_t bytes);
+static char g_stn_name[96] = " ";
+static void now_station(void) {   // Now Playing's Station row: the wheel station the radio plays ("Off" with the radio off)
+    static char r[1500]; int cur = -1, n = 0, pos = 0;
+    if (radio_cmd("stations", r, sizeof r) || sscanf(r, "%d %d%n", &cur, &n, &pos) < 2) snprintf(g_stn_name, sizeof g_stn_name, " ");
+    else if (cur < 0) snprintf(g_stn_name, sizeof g_stn_name, "Off");
+    else {
+        char *e = strchr(r + pos, '\n'); e = e ? e + 1 : NULL;
+        for (int k = 0; e && k < cur; k++) { e = strchr(e, '\t'); if (e) e++; }
+        if (e) { char *tab = strchr(e, '\t'); if (tab) *tab = 0; char cl[64]; clean(cl, e, sizeof cl); cut(g_stn_name, cl, 30, 80); }   // (the pill: ~30 characters)
+    }
+    phone_text(6, g_stn_name);
+}
 static void page_texts(void) {   // the slots shared between pages (layout.py: which page shows which)
     char v[300];
-    if (g_page == P_NOW) { phone_text(2, g_status); snprintf(v, sizeof v, "%d%%", g_vol); phone_text(4, v); }
+    if (g_page == P_NOW) {
+        phone_text(2, g_status);
+        if (g_split && g_media >= 0) {    // the level of where you are (the game's Media is that one)
+            snprintf(v, sizeof v, "%s  %d%%", g_veh ? "In a vehicle" : "On foot", g_media * 10); phone_text(4, v);
+        } else {
+            if (g_media >= 0) snprintf(v, sizeof v, "Volume  %d%%", g_media * 10); else snprintf(v, sizeof v, "On-foot volume  %d%%", g_vol);
+            phone_text(4, v);
+        }
+        now_station();
+    }
     else if (g_page == P_LIBRARY) { src_summary(v, sizeof v); phone_text(2, v); }
     else if (g_page == P_ARTIST) phone_text(4, g_art_name);
     else if (ALBUMPAGE(g_page)) { phone_text(4, g_alb_name); phone_text(6, g_alb_name); phone_text(7, g_alb_by); }
-    else if (g_page == P_SETTINGS) { phone_text(4, g_delay_tx); phone_text(5, g_footout); src_summary(v, sizeof v); phone_text(2, v); }
+    else if (g_page == P_SETTINGS) {
+        if (g_overall >= 0) snprintf(v, sizeof v, "%d%%", g_overall * 10); else snprintf(v, sizeof v, "In the game");
+        phone_text(6, v);
+        if (g_padv < 0) snprintf(v, sizeof v, " "); else if (!g_psvc) snprintf(v, sizeof v, "%d%% (next game)", g_padv * 10); else snprintf(v, sizeof v, "%d%%", g_padv * 10);
+        phone_text(8, v); phone_text(4, g_delay_tx); phone_text(5, g_footout); src_summary(v, sizeof v); phone_text(2, v); phone_text(7, "On a game station: a new one when each song ends"); }
 }
 static int g_tri = 1;   // Triangle opens us (the switch on page 0)
 static int g_widget = 1;   // the home screen widget (the card) shown; off while <dir>/widget-off exists
@@ -119,6 +149,10 @@ static int bits(void) {   // INT(2) above bits 0, 1: the switches (layout.py STA
 static char g_tri_off[160];
 static char g_light_on[160]; static int g_light;   // <phone dir>/light: light mode (the Dark switch off)
 static char g_widget_off[160];
+static char g_hop_file[160]; static int g_hop_on, g_hop_active = 1;   // station shuffle (<phone dir>/hop): enabled / not paused
+static char g_hop_st[64], g_hop_ti[160]; static double g_hop_t, g_gs_t;   // the last game song seen; the last hop; the last gs answer
+static int g_radio_seen, g_rstopped;   // g_rstopped: a game station stopped (gs "S <name>")
+static double g_fast_until;   // poll quicker until then (a station press)   // the radio answered once this run
 static void now_playing(double t) {
     char st[600] = {0}, title[160], artist[160], state[16] = {0};
     int el = -1, tot = -1, pos = 0, cur = 0, nt = 0, vol = 0, sh = 0, nq = 0;
@@ -128,40 +162,63 @@ static void now_playing(double t) {
         char mode[16]; el = tot = -1; pos = 0;
         if (sscanf(st, "%15s %d/%d vol %d mode %15s %n", state, &cur, &nt, &vol, mode, &pos) < 5 || !pos) pos = (int)strlen(st);
     } else {
-        phone_require(0, 0);   // no radio (for 3 s: the Needs screen)
+        // no radio: the Needs screen only until the radio is first seen. A radio restart later just shows the text below:
+        // swapping the app's screen while the phone opened crashed the game (2026-12-10 20:21:46)
+        if (!g_radio_seen) phone_require(0, 0);
         phone_text(0, "FruityMusic"); phone_text(1, "The radio is not running");
-        phone_int(0, 0); phone_int(1, 0); phone_int(2, bits()); g_el = g_tot = -1; return;
+        phone_int(0, 0); phone_int(1, 0); phone_int(2, bits()); phone_int(4, 0); g_el = g_tot = -1; return;
     }
-    phone_require(0, 1);
+    phone_require(0, 1); g_radio_seen = 1;
     split(st + pos, artist, title, sizeof title);
     char gs[400];   // pocket radio: the car plays a game station: "<elapsed ms> <length ms> <station>\t<title>\t<artist>"
-    if (!radio_cmd("gs", gs, sizeof gs) && gs[0] != '-' && sscanf(gs, "%d %d %n", &el, &tot, &pos) >= 2 && pos) {
+    int got = !radio_cmd("gs", gs, sizeof gs);
+    g_rstopped = got && gs[0] == 'S' && gs[1] == ' ';
+    if (g_rstopped) {   // a game station stopped (Stop): it stays on screen, Play turns it on again
+        clean(title, gs + 2, sizeof title); snprintf(g_station, sizeof g_station, "%.60s", gs + 2);
+        snprintf(artist, sizeof artist, "Stopped");
+        track_time(-1, -1, 0, t); g_playing = 0;
+        phone_text(0, title); phone_text(1, artist);
+        phone_int(2, sh << 1 | bits()); phone_int(4, 1); phone_int(5, g_hop_on ? 2 + g_hop_active : 0); phone_int(6, g_hop_on | g_split << 1);
+        g_gs_t = t; return;
+    }
+    if (got && gs[0] != '-' && sscanf(gs, "%d %d %n", &el, &tot, &pos) >= 2 && pos) {
         char *sn = gs + pos, *ti = strchr(sn, '\t'), *ar = ti ? strchr(ti + 1, '\t') : NULL;
         if (ti) *ti++ = 0;
         if (ar) *ar++ = 0;
         clean(title, ti && *ti ? ti : sn, sizeof title);
         snprintf(g_station, sizeof g_station, "%.60s", sn);
-        if (ar && *ar) { char a2[160]; clean(a2, ar, sizeof a2); snprintf(artist, sizeof artist, "%.100s \xc2\xb7 %.50s", a2, sn); }
-        else clean(artist, ti && *ti ? sn : " ", sizeof artist);
-        track_time(el / 1000, tot > 0 ? tot / 1000 : -1, 1, t);
+        clean(artist, ar && *ar ? ar : " ", sizeof artist);   // the artist only (the station shows in its own pill)
+        track_time(-1, -1, 1, t);   // a game station: no bar or times (its length is rarely known)
         g_playing = 1;
         phone_text(0, title); phone_text(1, artist);
-        phone_int(2, 1 | sh << 1 | bits());
+        phone_int(2, 1 | sh << 1 | bits()); phone_int(4, 3); phone_int(5, g_hop_on ? 2 + g_hop_active : 0); phone_int(6, g_hop_on | g_split << 1);
+        g_gs_t = t;
+        if (strcmp(sn, g_hop_st)) { snprintf(g_hop_st, sizeof g_hop_st, "%s", sn); snprintf(g_hop_ti, sizeof g_hop_ti, "%s", title); }
+        else if (strcmp(title, g_hop_ti)) {   // the station's song changed: station shuffle moves on (not more than once in 20 s)
+            int had = g_hop_ti[0] != 0; snprintf(g_hop_ti, sizeof g_hop_ti, "%s", title);
+            if (had && title[0] && g_hop_on && g_hop_active && t - g_hop_t > 20) {
+                char rr[64]; g_hop_t = t; radio_cmd("station r", rr, sizeof rr); phone_log("station shuffle: song over, %s", rr[0] ? rr : "no reply");
+            }
+        }
         return;
     }
+    // a game station between two songs (gs "-" for a moment): it stays on screen unless ours really plays (it was
+    // "idle" only: with ours paused the screen flipped to our paused track and back every poll, the play and pause
+    // glyphs fading into each other)
+    if (g_station[0] && t - g_gs_t < 4 && strcmp(state, "playing")) return;
     if (!nt) { snprintf(title, sizeof title, "No music yet"); snprintf(artist, sizeof artist, "Library \xe2\x80\xba Music sources"); }   // a fresh install / server not reached
     int playing = !strcmp(state, "playing");   // "idle": nobody hears it (another station, radio off, the pause menu): held
-    g_station[0] = 0; g_idle = !strcmp(state, "idle");
+    g_station[0] = 0; g_idle = !strcmp(state, "idle"); phone_int(5, 1); phone_int(6, g_hop_on | g_split << 1);
     track_time(el, tot, playing, t);
     g_playing = playing;
-    phone_text(0, title); phone_text(1, artist); phone_int(2, playing | sh << 1 | bits());
+    phone_text(0, title); phone_text(1, artist); phone_int(2, playing | sh << 1 | bits()); phone_int(4, playing ? 2 : 0);
 }
 
 // ---- the lists (Browse, Up Next, Radio, Sources): ROWS rows of texts 2 + 3, rows map to radio entries ----
 static int g_off[NPAGE], g_total;
 // row i: 'q' queue entry / 'o' track (index) / 'a' album / 'r' artist / 't' an album's track (g_idx: the track,
 // g_pos_in: its place in the album) / 's' station / 'S' source (g_idx: its line in "src"), 0 = empty
-static char g_kind[ROWS]; static int g_idx[ROWS], g_pos_in[ROWS];
+static char g_kind[ROWS]; static int g_idx[ROWS], g_pos_in[ROWS], g_secs[ROWS];
 static char g_src_id[ROWS][16]; static int g_src_on[ROWS];
 static char g_name[ROWS][64], g_name2[ROWS][96];   // an album / artist row's two lines (the page it opens shows them)
 static size_t prefix(const char *s, size_t chars, size_t bytes) {   // bytes of the longest prefix of whole UTF-8
@@ -202,15 +259,15 @@ static void stations_refresh(void) {   // Radio: the game's stations, ROWS at a 
             cut(aa, k == cur ? "Playing" : " ", ARTIST_CHARS, ARTIST_BYTES);
             if (bad && k == g_tune_idx) cut(aa, g_tune_msg, ARTIST_CHARS, ARTIST_BYTES);
             g_kind[i] = 's'; g_idx[i] = k;
-            o += (size_t)snprintf(ti + o, sizeof ti - o, "%s%s~n~ ", i ? "~n~" : "", ta);
-            q += (size_t)snprintf(ar + q, sizeof ar - q, "%s ~n~%s", i ? "~n~" : "", aa);
+            o += (size_t)snprintf(ti + o, sizeof ti - o, "%s%s~n~ ~n~ ", i ? "~n~" : "", ta);
+            q += (size_t)snprintf(ar + q, sizeof ar - q, "%s ~n~%s~n~ ", i ? "~n~" : "", aa);
             i++;
         }
         e = tab ? tab + 1 : NULL;
     }
-    for (; i < ROWS && o < sizeof ti - 8; i++) o += (size_t)snprintf(ti + o, sizeof ti - o, "%s ~n~ ", i ? "~n~" : "");
+    for (; i < ROWS && o < sizeof ti - 8; i++) o += (size_t)snprintf(ti + o, sizeof ti - o, "%s ~n~ ~n~ ", i ? "~n~" : "");
     int a = g_off[P_RADIO] + 1, b = g_off[P_RADIO] + ROWS; if (b > n) b = n;
-    if (n && o < sizeof ti - 24) snprintf(ti + o, sizeof ti - o, "~n~~n~%d\xe2\x80\x93%d of %d", a, b, n);
+    if (n && o < sizeof ti - 24) snprintf(ti + o, sizeof ti - o, "~n~%d\xe2\x80\x93%d of %d", a, b, n);
     phone_text(2, ti); phone_text(3, q ? ar : " ");
 }
 static void sources_refresh(void) {   // Sources: a row per source, "On · <status>" / "Off" under its name
@@ -226,12 +283,12 @@ static void sources_refresh(void) {   // Sources: a row per source, "On · <stat
         else snprintf(sub, sizeof sub, "On \xc2\xb7 %.200s", s2);
         cut(ta, src_name(id), TITLE_CHARS, TITLE_BYTES); cut(aa, sub, ARTIST_CHARS, ARTIST_BYTES);
         g_kind[i] = 'S'; g_idx[i] = i; snprintf(g_src_id[i], sizeof g_src_id[i], "%s", id); g_src_on[i] = on;
-        o += (size_t)snprintf(ti + o, sizeof ti - o, "%s%s~n~ ", i ? "~n~" : "", ta);
-        q += (size_t)snprintf(ar + q, sizeof ar - q, "%s ~n~%s", i ? "~n~" : "", aa);
+        o += (size_t)snprintf(ti + o, sizeof ti - o, "%s%s~n~ ~n~ ", i ? "~n~" : "", ta);
+        q += (size_t)snprintf(ar + q, sizeof ar - q, "%s ~n~%s~n~ ", i ? "~n~" : "", aa);
         i++;
     }
     g_total = i;
-    for (; i < SRC_ROWS && o < sizeof ti - 8; i++) o += (size_t)snprintf(ti + o, sizeof ti - o, "%s ~n~ ", i ? "~n~" : "");
+    for (; i < SRC_ROWS && o < sizeof ti - 8; i++) o += (size_t)snprintf(ti + o, sizeof ti - o, "%s ~n~ ~n~ ", i ? "~n~" : "");
     phone_text(2, ti); phone_text(3, q ? ar : " "); phone_text(5, " ");
 }
 static void list_refresh(void) {   // text 2: titles (white), text 3: artists (grey); two labels over each other, a
@@ -256,28 +313,36 @@ static void list_refresh(void) {   // text 2: titles (white), text 3: artists (g
         char *e = p + 1, *nl = strchr(e, '\n'); if (nl) *nl = 0;
         char *tab = strchr(e, '\t'), ta[TITLE_BYTES + 4] = " ", aa[ARTIST_BYTES + 4] = " ";
         char *tab2 = tab ? strchr(tab + 1, '\t') : NULL;
-        if (tab && (e[0] == 'q' || e[0] == 'o') && !tab2) { g_kind[i] = e[0]; g_idx[i] = atoi(e + 1); row_for(ta, aa, tab + 1, e[0] == 'q'); }
+        g_secs[i] = 0;
+        if (tab && (e[0] == 'q' || e[0] == 'o') && !tab2) {   // "q<k> <secs>\t<artist - title>" (<secs>: newer radios)
+            g_kind[i] = e[0]; g_idx[i] = atoi(e + 1); const char *sp = strchr(e, ' ');
+            if (sp && sp < tab) g_secs[i] = atoi(sp + 1);
+            row_for(ta, aa, tab + 1, e[0] == 'q'); }
         else if (tab && tab2 && strchr("art", e[0])) {   // "<kind><n>\t<line 1>\t<line 2>" ('t': "t<k> <track>")
             *tab2 = 0; char l1[160], l2[160];
             g_kind[i] = e[0];
-            if (e[0] == 't') { g_pos_in[i] = atoi(e + 1); const char *sp = strchr(e, ' '); g_idx[i] = sp ? atoi(sp + 1) : -1; }
+            if (e[0] == 't') { g_pos_in[i] = atoi(e + 1); const char *sp = strchr(e, ' '); g_idx[i] = sp ? atoi(sp + 1) : -1;   // "t<k> <track> [<secs>]"
+                               const char *sp2 = sp ? strchr(sp + 1, ' ') : NULL; if (sp2 && sp2 < tab) g_secs[i] = atoi(sp2 + 1); }
             else g_idx[i] = atoi(e + 1);
             clean(l1, tab + 1, sizeof l1); clean(l2, tab2 + 1, sizeof l2);
             snprintf(g_name[i], sizeof g_name[i], "%s", l1); snprintf(g_name2[i], sizeof g_name2[i], "%s", l2);
             cut(ta, l1, TITLE_CHARS, TITLE_BYTES); cut(aa, l2[0] ? l2 : " ", ARTIST_CHARS, ARTIST_BYTES);
         }
-        o += (size_t)snprintf(ti + o, sizeof ti - o, "%s%s~n~ ", i ? "~n~" : "", ta);
-        q += (size_t)snprintf(ar + q, sizeof ar - q, "%s ~n~%s", i ? "~n~" : "", aa);
-        if (w < sizeof rt - 12) w += (size_t)snprintf(rt + w, sizeof rt - w, "%s%s~n~ ", i ? "~n~" : "", g_kind[i] == 'a' || g_kind[i] == 'r' ? "\xe2\x80\xba" : " ");
+        o += (size_t)snprintf(ti + o, sizeof ti - o, "%s%s~n~ ~n~ ", i ? "~n~" : "", ta);
+        q += (size_t)snprintf(ar + q, sizeof ar - q, "%s ~n~%s~n~ ", i ? "~n~" : "", aa);
+        char len[16] = " ";
+        if (g_kind[i] == 'a' || g_kind[i] == 'r') snprintf(len, sizeof len, "\xe2\x80\xba");
+        else if (g_secs[i] > 0) snprintf(len, sizeof len, "%d:%02d", g_secs[i] / 60, g_secs[i] % 60);
+        if (w < sizeof rt - 20) w += (size_t)snprintf(rt + w, sizeof rt - w, "%s%s~n~ ~n~ ", i ? "~n~" : "", len);
         p = nl; if (o >= sizeof ti - 1 || q >= sizeof ar - 1) break;
     }
     if (!g_total && !i) {
-        o += (size_t)snprintf(ti + o, sizeof ti - o, "%s~n~ ", g_page == P_UPNEXT ? "Nothing up next" : "No music yet: see Sources in the Library");
-        q += (size_t)snprintf(ar + q, sizeof ar - q, " ~n~ "); i++;
+        o += (size_t)snprintf(ti + o, sizeof ti - o, "%s~n~ ~n~ ", g_page == P_UPNEXT ? "Nothing up next" : "No music yet: see Sources in the Library");
+        q += (size_t)snprintf(ar + q, sizeof ar - q, " ~n~ ~n~ "); i++;
     }
-    for (; i < per && o < sizeof ti - 8; i++) o += (size_t)snprintf(ti + o, sizeof ti - o, "%s ~n~ ", i ? "~n~" : "");
+    for (; i < per && o < sizeof ti - 8; i++) o += (size_t)snprintf(ti + o, sizeof ti - o, "%s ~n~ ~n~ ", i ? "~n~" : "");
     int a = off + 1, b = off + per; if (b > g_total) b = g_total;
-    if (g_total && o < sizeof ti - 24) snprintf(ti + o, sizeof ti - o, "~n~~n~%d\xe2\x80\x93%d of %d", a, b, g_total);
+    if (g_total && o < sizeof ti - 24) snprintf(ti + o, sizeof ti - o, "~n~%d\xe2\x80\x93%d of %d", a, b, g_total);
     phone_text(2, ti); phone_text(3, q ? ar : " "); phone_text(5, w ? rt : " ");
 }
 static void lib_open(int i) {   // an artist / album row: its page (the radio's lists are read once it is on screen)
@@ -302,10 +367,23 @@ void app_init(void) {
     snprintf(g_widget_off, sizeof g_widget_off, "%s/widget-off", phone_dir());
     g_widget = access(g_widget_off, F_OK) != 0; phone_card_show(g_widget);
     snprintf(g_light_on, sizeof g_light_on, "%s/light", phone_dir());
+    snprintf(g_hop_file, sizeof g_hop_file, "%s/hop", phone_dir()); g_hop_on = access(g_hop_file, F_OK) == 0;
     g_light = access(g_light_on, F_OK) == 0; phone_variant(g_light);
 }
+// Previous / Next (Now Playing, the widget): a song at once; on a game station, the station
+static void skip_press(int dir) {
+    double t = phone_now();
+    if (g_station[0]) {   // a game station plays: Previous / Next change the station
+        g_fast_until = t + 3; g_tnp = 0;
+        char r[64] = ""; radio_cmd(dir > 0 ? "station 1" : "station -1", r, sizeof r);
+        phone_log("skip %+d on a station: %s", dir, r[0] ? r : "no reply"); return;
+    }
+    radio_cmd(dir > 0 ? "next" : "prev", NULL, 0); phone_log("skip %+d", dir);
+    g_tnp = 0; g_tlist = t - 2.7;
+}
 void app_tick(double t) {
-    if (t - g_tnp > 1.0) { g_tnp = t; now_playing(t); speaker_poll(); page_texts(); }
+    // 0.5 s; 0.2 s for 3 s after a station press (the pill's name, the art and the song follow the tune at once)
+    if (t - g_tnp > (t < g_fast_until ? 0.2 : 0.5)) { g_tnp = t; now_playing(t); speaker_poll(); page_texts(); }
     if (t - g_tlist > 3.0) { g_tlist = t; list_refresh(); }   // the queue moves on as tracks end
     if (g_page == P_SETTINGS) { phone_int(0, g_sync < 0 ? -g_sync : g_sync); phone_int(1, 500); }   // Settings: the delay bar
     else if (g_el >= 0 && g_tot > 0) {      // progress (the meter's Value/Maximum and the m:ss labels bind these)
@@ -321,10 +399,15 @@ void app_event(int ev) {
         g_page = ev - PHONE_EV_PAGE(0); phone_log("page %d", g_page); list_refresh(); page_texts(); return;
     }
     switch (ev) {
-    case EV_FF_PLAYPAUSE: case PHONE_EV_CARD_PLAYPAUSE: radio_cmd("status", st, sizeof st);
+    case EV_FF_PLAYPAUSE: case PHONE_EV_CARD_PLAYPAUSE:
+        if (g_station[0]) {   // a game station: Stop / Play (the radio off and on again; it stays on screen)
+            radio_cmd(g_rstopped ? "radioplay" : "radiostop", NULL, 0); phone_log("%s", g_rstopped ? "radio play" : "radio stop");
+            g_rstopped = !g_rstopped; break;
+        }
+        radio_cmd("status", st, sizeof st);
         radio_cmd(!strncmp(st, "paused", 6) ? "resume" : "pause", NULL, 0); phone_log("play/pause (was: %.60s)", st[0] ? st : "no reply"); break;
-    case EV_FF_NEXT: case PHONE_EV_CARD_NEXT: radio_cmd("next", NULL, 0); break;
-    case EV_FF_PREV: case PHONE_EV_CARD_PREV: radio_cmd("prev", NULL, 0); break;
+    case EV_FF_NEXT: case PHONE_EV_CARD_NEXT: skip_press(1); return;
+    case EV_FF_PREV: case PHONE_EV_CARD_PREV: skip_press(-1); return;
     case EV_FF_PLAYALL: case EV_FF_QUEUEALL:   // an album page's Play / Add to Up Next
         if (g_alb < 0) break;
         snprintf(c, sizeof c, ev == EV_FF_PLAYALL ? "playalbum %d 0" : "enqueuealbum %d", g_alb); radio_cmd(c, NULL, 0); phone_log("%s", c); break;
@@ -351,7 +434,35 @@ void app_event(int ev) {
         if (!k) radio_cmd("foot off", NULL, 0);
         else { snprintf(c, sizeof c, "footout %s", fo[k]); radio_cmd(c, NULL, 0); if (!g_foot) radio_cmd("foot on", NULL, 0); }
         phone_log("on foot: %s", fo[k]); break; }
-    case EV_FF_VOL: {               // on-foot volume: a tap 5 %, held 10 %
+    case EV_FF_HOP:      // Settings: station shuffle (on: active right away)
+        g_hop_on = !g_hop_on; g_hop_active = 1; phone_log("station shuffle %s", g_hop_on ? "on" : "off");
+        if (g_hop_on) { FILE *f = fopen(g_hop_file, "w"); if (f) fclose(f); } else unlink(g_hop_file);
+        g_tnp = 0; break;
+    case EV_FF_SPLITVOL:    // Settings: separate on-foot and vehicle volume
+        g_split = !g_split; radio_cmd(g_split ? "split on" : "split off", NULL, 0); phone_log("separate volumes %s", g_split ? "on" : "off");
+        g_mf = g_mc = g_split ? g_media : -1; phone_int(6, g_hop_on | g_split << 1); g_tnp = 0; break;
+    case EV_FF_HOPBTN:   // Now Playing on a game station: station shuffle paused / resumed
+        g_hop_active = !g_hop_active; phone_log("station shuffle %s", g_hop_active ? "resumed" : "paused"); g_tnp = 0; break;
+    case EV_FF_STATION:             // Station row: Left = the previous station on the wheel, Right / Cross = the next
+        g_fast_until = phone_now() + 3; g_tnp = 0;   // the tune's art and song: polled quicker
+        radio_cmd(left ? "station -1" : "station 1", st, sizeof st); phone_log("station %s: %s", left ? "-1" : "+1", st[0] ? st : "no reply");
+        g_tnp = 0; break;
+    case EV_FF_MASTER:              // Settings: the game's Overall level (a step of 10 %)
+        if (g_overall < 0) return;
+        g_overall += left ? -1 : 1; if (g_overall < 0) g_overall = 0; if (g_overall > 10) g_overall = 10;
+        snprintf(c, sizeof c, "overall %d", g_overall); radio_cmd(c, NULL, 0); page_texts(); return;
+    case EV_FF_PADVOL:              // Settings: the controller's own level (a step of 10 %)
+        if (g_padv < 0) return;
+        g_padv += left ? -1 : 1; if (g_padv < 0) g_padv = 0; if (g_padv > 10) g_padv = 10;
+        snprintf(c, sizeof c, "padvol %d", g_padv); radio_cmd(c, NULL, 0); page_texts(); return;
+    case EV_FF_VOL: {               // the game's Media level (the radio everywhere, ours on foot too): a step of 10 %
+        if (g_split && g_media >= 0) {   // separate levels: the one of where you are (on foot / in a vehicle)
+            int *lv = g_veh ? &g_mc : &g_mf;
+            *lv = g_media + (left ? -1 : 1); if (*lv < 0) *lv = 0; if (*lv > 10) *lv = 10; g_media = *lv;
+            snprintf(c, sizeof c, "%s %d", g_veh ? "mediacar" : "mediafoot", *lv); radio_cmd(c, NULL, 0); page_texts(); return; }
+        if (g_media >= 0) {         // (without it: the on-foot volume, a tap 5 %, held 10 %)
+            g_media += left ? -1 : 1; if (g_media < 0) g_media = 0; if (g_media > 10) g_media = 10;
+            snprintf(c, sizeof c, "media %d", g_media); radio_cmd(c, NULL, 0); page_texts(); return; }
         int r = phone_repeat(), step = r < 3 ? 5 : 10;
         g_vol = left ? (g_vol - 1) / step * step : g_vol / step * step + step;
         if (g_vol < 0) g_vol = 0; if (g_vol > 100) g_vol = 100;

@@ -25,6 +25,9 @@ int   game_wheel_pad(void);
 // The game's own station name and song line again (on stop).
 void  game_station_restore(void);
 uint64_t game_tuned(void);
+uint64_t game_wheel_station(int idx);
+int   game_media(int *media, int *overall);   // Settings > Audio: Media and Overall (0..10); -1 unknown
+int   game_media_set(int level);           // Media (0..10): the radio everywhere, the TV; 0 ok   // the wheel's station idx (0: none)
 int   game_station_name(uint64_t st, char *name, size_t n);
 void  game_track_diag(void);
 void  game_peek(uint64_t a, int n);
@@ -36,12 +39,23 @@ int   game_station_now(char *station, size_t sn, char *title, size_t tn, char *a
 // game's own icon again. game_icon_tick (~1 s) keeps ours in place if the game reloads the texture.
 void  game_icon_set(const uint8_t *bc7);
 void  game_icon_tick(void);
+void  game_icon_fallback(const uint8_t *bc7);   // shown for a game station whose own icon is not loaded
+int   game_icon_due(void);              // a station icon change waits (apply without the 1 s wait)
 void  game_icon_station(uint64_t st);   // pocket radio: show this station's icon in ours (0: ours again)
 // Station picker: the wheel's stations (tab-separated names; *cur = tuned index or -1), the count or -1. game_tune
 // switches the player's radio (vehicle, or on foot with foot = 1) to wheel station idx: 0 ok. tunediag logs both radios.
 int   game_stations(char *out, size_t n, int *cur);
 int   game_tune(int idx, int foot);
+uint64_t game_car_station(void);   // in a vehicle: the station its radio wants (0: none)
+int   game_foot_adopt(void);   // on foot: the game wheel's newer pick taken over as ours (1)
+int   game_overall_set(int v);   // the game's Overall level 0..10 (0 ok)
+int   game_car_power(int on);   // the vehicle radio on / off (0 ok)
+int   game_prearm(uint64_t st, int veh);   // the radio not in use pre-tuned to st (1 written, 0 already there)
+int   game_follow(uint64_t st, int veh);
+void  game_icon_stat(void);   // diagnostics: the wheel rows' icons (loaded or not) and our icon requests
+int   game_icon_load(void);   // every wheel icon requested (kept in), once per run: 0 done   // getting in / out: the radio you get to plays st (veh: the vehicle's, else on foot)
 void  game_tune_diag(void);
+extern uint32_t g_donor;       // our station (asset name hash; radio.txt station_hash=, default The Vault)
 extern char g_skip[8];          // attach steps left out (radio.txt skip=): b l i m
 int   game_foot_radio(int on);       // the game's on-foot (headphones) radio on / off: 0 ok
 int   game_native(uint64_t fn, int argc, const uint64_t *args, uint64_t ret[3]);   // diagnostic (pedswap): 0 ok

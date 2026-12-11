@@ -5,15 +5,17 @@ Pages (FruitBasket 0.2.0: 13 of them; page n is index n, app.c P_*): tabs 0 Now 
 4 Settings (top right), 5 Sources; from the Library 6 Artists, 8 Albums, 9 Songs; 10 an artist (its albums: app.c opens it
 with phone_page), 11 an album (its tracks), 12 the same from an artist (so Back goes there); 7 About.
 Values (app.c):
-  INT(0) / INT(1): the track's elapsed / length ms (Settings: the controller delay and its max)
+  INT(4): the transport glyph: bit 0 a game station, bit 1 playing (0/1 Play, 2 Pause, 3 Stop); INT(5): the shuffle button (now_playing);
+  INT(6): bit 0 station shuffle on, bit 1 separate on-foot / vehicle volume (Settings)
+  INT(0) / INT(1): the track's elapsed / length ms; length 0 (a game station: always) hides the bar and times (Settings: the controller delay and its max)
   INT(2) (STATE): bit 0 playing, 1 shuffle, 2 Triangle opens us, 3 the home screen widget, 4 radio on foot, 5 the controller in
          the car, 6 pocket radio, 7 the car: the controller alone
   TEXT(0) title, TEXT(1) artist (also the home screen card's)
   lists (Browse, Up Next, Radio, Sources): TEXT(2) the rows' first lines (white), TEXT(3) their second lines (gray), TEXT(5)
          the right column (a track's length, >, "Playing"); "~n~" between lines, the range line under the rows
-  Now Playing: TEXT(2) where it plays, TEXT(4) the volume; Library: TEXT(2) what the sources have; an artist / album: TEXT(4)
+  Now Playing: TEXT(2) where it plays, TEXT(4) the volume (split: on foot / in a vehicle, where you are), TEXT(6) the station the radio is on; Library: TEXT(2) what the sources have; an artist / album: TEXT(4)
          its title; an album: TEXT(6) its name, TEXT(7) artist · tracks;
-  Settings: TEXT(2) the sources, TEXT(4) the controller delay, TEXT(5) on foot's output"""
+  Settings: TEXT(2) the sources, TEXT(4) the controller delay, TEXT(5) on foot's output, TEXT(6) the TV volume (the game's Overall), TEXT(8) the controller's"""
 import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.environ.get('FRUITBASKET') or os.path.join(HERE, '../FruitBasket'), 'sdk/layout'))   # the SDK
@@ -42,16 +44,16 @@ PLAYING, PAUSED, SHUF_ON, SHUF_OFF, TRI_ON, WIDGET_ON = bit(1), bit(1, False), b
 
 NOW, LIBRARY, UPNEXT, RADIO, SETTINGS, SOURCES, ARTISTS, ALBUMS, SONGS, ARTIST, ALBUM, ARTALBUM = 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12
 assert ui.ABOUT == 7
-TITLES = {NOW: 'Now Playing', LIBRARY: 'Library', UPNEXT: 'Up Next', RADIO: 'Radio', SETTINGS: 'Settings', SOURCES: 'Sources',
+TITLES = {NOW: 'FruityMusic', LIBRARY: 'Library', UPNEXT: 'Up Next', RADIO: 'Radio', SETTINGS: 'Settings', SOURCES: 'Sources',
           ARTISTS: 'Artists', ALBUMS: 'Albums', SONGS: 'Songs'}
 UNDER_LIBRARY = [ARTISTS, ALBUMS, SONGS, ARTIST, ALBUM, ARTALBUM, SOURCES]
 PARENTS = {ARTISTS: LIBRARY, ALBUMS: LIBRARY, SONGS: LIBRARY, ARTIST: ARTISTS, ALBUM: ALBUMS, ARTALBUM: ARTIST, SETTINGS: UP, SOURCES: UP}
 BACK_TEXT = {ARTISTS: 'Library', ALBUMS: 'Library', SONGS: 'Library', ARTIST: 'Artists', ALBUM: 'Albums', ARTALBUM: 'Artist'}
-TABS = [(NOW, 'Now Playing', 'now'), (LIBRARY, 'Library', 'library'), (UPNEXT, 'Up Next', 'upnext'), (RADIO, 'Radio', 'radio')]
+TABS = [(NOW, 'Now Playing', 'now'), (LIBRARY, 'Library', 'library'), (UPNEXT, 'Up Next', 'upnext')]   # (the Radio page: Now Playing's station pill instead)
 TAB_H = pt(49)
 ROWS = 6                      # list rows (app.c ROWS)
-LIST_PT = 36; LINE = 48       # a line of game text is ~1.34 x the point size
-ROW_H = 2 * LINE + 24         # title, its second line, a gap
+LIST_PT = 30; LINE = 40       # a line of game text is ~1.33 x the point size (measured: 36 pt -> 47.6)
+ROW_H = 3 * LINE              # title, its second line, a blank line: whole lines, so the text keeps to its rows
 W = 864
 X = pt(15)                    # the left inset of cells and rows
 
@@ -139,9 +141,36 @@ def cell(name, text_, value=None, chevron=False, behaviors=None, sep=True, extra
 def group(name, rows):
     """A grouped section: hairline, rows (the last built with sep=False), hairline; Up / Down through it."""
     return stack('GRP_' + name, [hair('RECT_Top')] + rows + [hair('RECT_Bottom')], LP(), padding=0, behaviors=[nav(None)])
-def boxed(name, row):
-    """A widget row (stepper, slider) on a cell's background."""
-    return panel('BOX_' + name, [rect('RECT_Cell', color=CELL, lp=FILL()), row], LP(h=pt(46) + 16))
+def round_key(name, g, lp, d=56):
+    """A round - / + key that turns the accent while its row has focus."""
+    return panel('PAN_' + name, [rect('RECT_KeyBg', color=HAIR, radius=d // 2, lp=FILL()),
+                                 rect('RECT_KeyHi', color=ACCENT, radius=d // 2, lp=FILL(), binding=focus_binding()),
+                                 label('TXT_Key', g, 'WIDGET_HEADER_TEXT', CENTER(), color=INK, size=d * 3 // 4)], lp)
+def cslider(name, ev, title, value, maximum, binding=None, hint=None):
+    """cstep's look as a slider: title and value, then [-] track [+], then the hint. One focusable (see cstep)."""
+    d, top = 56, pt(10); ky = top + pt(17) + 24; tw = W - 2 * (X + d + 20)
+    h = ky + d + (pt(12) + 36 if hint else 20)
+    k = [rect('RECT_Cell', color=CELL, lp=FILL()), rect('RECT_Hilite', color=HILITE, lp=FILL(), binding=focus_binding()),
+         label('TXT_%sTitle' % name, title, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT', va='VALIGN_TOP', m=(X, top, 0, 0)), color=INK, size=pt(17)),
+         label('TXT_' + name, ' ', 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_RIGHT', va='VALIGN_TOP', m=(0, top, X, 0)), color=GRAY, size=pt(17), binding=binding),
+         round_key(name + 'Minus', '\u2212', LP(d, d, ha='HALIGN_LEFT', va='VALIGN_TOP', m=(X, ky, 0, 0))),
+         meter('METER_' + name, tw, 10, color=ACCENT, binding=bind_meter(value, maximum),
+               lp=LP(tw, 10, ha='HALIGN_LEFT', va='VALIGN_TOP', m=(X + d + 20, ky + (d - 10) // 2, 0, 0))),
+         round_key(name + 'Plus', '+', LP(d, d, ha='HALIGN_RIGHT', va='VALIGN_TOP', m=(0, ky, X, 0)))]
+    if hint: k.append(label('TXT_%sHint' % name, hint, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_CENTER', va='VALIGN_TOP', m=(0, ky + d + 12, 0, 0)), color=GRAY, size=pt(12)))
+    return panel('BTN_' + name, k, LP(h=h), [focusable(), selectable(event(ev)), adjustable(ev)])
+def cstep(name, ev, title, binding=None, text_=' ', vw=200, minus='\u2212', plus='+', extra=(), size=None):
+    """A grouped-table row that changes a value: title on the left, [minus] value [plus] on the right. One focusable
+    (no panel around it: a group's nav(None) would skip it). D-pad Left / Right and Cross post ev (see ui.stepper)."""
+    d = 56
+    def key(n, g, r): return round_key(name + n, g, LP(d, d, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, r, 0)))
+    k = [rect('RECT_Cell', color=CELL, lp=FILL()), rect('RECT_Hilite', color=HILITE, lp=FILL(), binding=focus_binding()),
+         label('TXT_%sTitle' % name, title, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT', va='VALIGN_CENTER', m=(X, 0, 0, 0)), color=INK, size=pt(17)),
+         key('Minus', minus, X + d + vw),
+         label('TXT_%s' % name, text_, 'WIDGET_SUBHEADER_TEXT', LP(vw, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X + d, 0)),
+               color=GRAY, size=size or pt(17), halign='CENTER', binding=binding),
+         key('Plus', plus, X)] + list(extra)
+    return panel('BTN_' + name, k, LP(h=pt(46) + 16), [focusable(), selectable(event(ev)), adjustable(ev)])
 
 ICON = os.environ.get('FF_ICON') or os.path.join(HERE, 'icon.png')
 app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES', icon=ICON, card=True, card_art=ART, card_controls=True,
@@ -160,46 +189,82 @@ def light(on):
     app.header_color = app.header_text_color = INK; app.header_bg = CELL; app.credits_color = GRAY
 
 # ---- Now Playing: the cover, title and artist, the time, the transport, where it plays, shuffle and volume ----
-def round_btn(ev, size, content, bg=None):
+def round_btn(ev, size, content, bg=None, binding=None):
     return panel('BTN_' + ev, [rect('RECT_Hilite', color=HILITE, radius=size // 2, lp=FILL(), binding=focus_binding())] +
                  ([rect('RECT_Bg', color=bg, radius=size // 2, lp=CENTER(size - 24, size - 24))] if bg else []) + [content],
-                 LP(size, size, va='VALIGN_CENTER'), [focusable(), selectable(event(ev))])
+                 LP(size, size, va='VALIGN_CENTER'), [focusable(), selectable(event(ev))], binding=binding)
 def skip_glyph(back, color):
     tri = image('IMG_Tri', 'audio_play', CENTER(64, 64), color=color, flip=back)
     bar = rect('RECT_Bar', color=color, radius=4, lp=CENTER(10, 52))
     return stack('STACK_Glyph', [bar, tri] if back else [tri, bar], CENTER(), horizontal=True, padding=0)
 def playpause():
-    pause = stack('STACK_Pause', [rect('RECT_PauseBar', color='COLOR_PURE_WHITE', radius=5, lp=CENTER(20, 68)) for _ in range(2)],
-                  CENTER(), horizontal=True, padding=20, binding=bind_alpha(STATE, {v: 100 for v in PLAYING}, default=0))
+    # (Alpha on each bar: a StackPanel's own Alpha doesn't reach its children in the game, so the bars stayed drawn)
+    # (a name each: a binding reaches only the first element of a name, the second bar stayed drawn)
+    pause = stack('STACK_Pause', [rect('RECT_PauseBar' + k, color='COLOR_PURE_WHITE', radius=5, lp=CENTER(20, 68),
+                                       binding=bind_alpha(INT(4), {2: 100}, default=0)) for k in 'LR'],
+                  CENTER(), horizontal=True, padding=20)
     play = image('IMG_Play', 'audio_play', CENTER(84, 84, m=(10, 0, 0, 0)), color='COLOR_PURE_WHITE',   # (a texture: fades, never hidden)
-                 binding=bind_alpha(STATE, {v: 100 for v in PAUSED}, default=0))
-    return panel('PAN_PlayPause', [pause, play], CENTER())
+                 binding=bind_alpha(INT(4), {0: 100, 1: 100}, default=0))
+    stop = rect('RECT_Stop', color='COLOR_PURE_WHITE', radius=8, lp=CENTER(64, 64), binding=bind_alpha(INT(4), {3: 100}, default=0))
+    return panel('PAN_PlayPause', [pause, stop, play], CENTER())
+def shown_btn(ev, size, content, path, value, op=None):
+    """A round button only while int path OP value (EQUAL by default): hidden, it takes no room or input. (The Visible
+    binding on the focusable panel itself: a button wrapped in a panel holding it was never reached by the row's nav.)"""
+    return round_btn(ev, size, content, binding=bind_if('Visible', path, value, op))
+def with_alpha(bnd, path, alphas, default):
+    """bnd (a BindingSet) plus an Alpha link from int path through {value: alpha} (default for the rest)."""
+    it = ui.kids(ui.kid(bind_alpha(path, alphas, default=default), 'LinkRequests'), 'Item')[0]
+    ui.kid(bnd, 'LinkRequests')[3].append(it); return bnd
+def pill(name, ev, binding, minus, plus, w=640, h=80):
+    """A rounded control: [minus] value [plus]; Left / Right (and Cross: plus) post ev. Keys turn the accent on focus."""
+    d = h - 20
+    def key(n, g, lp):
+        return panel('PAN_%s%s' % (name, n), [rect('RECT_KeyHi', color=ACCENT, radius=d // 2, lp=FILL(), binding=focus_binding()),
+                                             label('TXT_Key', g, 'WIDGET_HEADER_TEXT', CENTER(), color=INK, size=d * 3 // 4)], lp)
+    k = [rect('RECT_Pill', color=CELL, radius=h // 2, lp=FILL()), rect('RECT_PillHi', color=HILITE, radius=h // 2, lp=FILL(), binding=focus_binding()),
+         key('Minus', minus, LP(d, d, ha='HALIGN_LEFT', va='VALIGN_CENTER', m=(10, 0, 0, 0))),
+         label('TXT_' + name, ' ', 'WIDGET_SUBHEADER_TEXT', LP(w - 2 * (d + 24), ha='HALIGN_CENTER', va='VALIGN_CENTER'), color=INK, size=30,
+               halign='CENTER', behaviors=[marquee()], binding=binding),
+         key('Plus', plus, LP(d, d, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, 10, 0)))]
+    return panel('BTN_' + name, k, LP(w, h, ha='HALIGN_CENTER'), [focusable(), selectable(event(ev)), adjustable(ev)])
 @app.screen
 def now_playing():
-    A = 440
-    art = panel('PAN_Art', [rect('RECT_ArtBg', color=CELL, radius=28), image('IMG_Art', ART, CENTER(A, A))], LP(A, A, ha='HALIGN_CENTER', m=(0, 12, 0, 0)))
+    A, TOP = 500, 32   # the art (a square, ~58 % of the width) and its gap below the nav bar: FruityMusic's own music
+                       # (the shuffle row) fills the page to ~1201 of 1209; a game station leaves ~90 at the bottom
+    art = panel('PAN_Art', [rect('RECT_ArtBg', color=CELL, radius=28), image('IMG_Art', ART, CENTER(A, A))], LP(A, A, ha='HALIGN_CENTER', m=(0, TOP, 0, 0)))
     title = label('TXT_Title', ' ', 'WIDGET_HEADER_TEXT', LP(700, ha='HALIGN_CENTER', m=(0, 16, 0, 0)), color=INK, size=46,
                   behaviors=[marquee()], halign='CENTER', binding=bind_text(TEXT(0)))
     artist = label('TXT_Artist', ' ', 'WIDGET_SUBHEADER_TEXT', LP(700, ha='HALIGN_CENTER'), color=ACCENT, size=38,
                    behaviors=[marquee()], halign='CENTER', binding=bind_text(TEXT(1)))
-    progress = meter('METER_Progress', 700, 8, color=ACCENT, binding=bind_meter(INT(0), INT(1)))
+    # the bar and both times fade out with no length (a game station, nothing playing): the alpha is a second link in
+    # each element's own binding (an alpha on a stack / panel around them did nothing)
+    def no_len(bnd): return with_alpha(bnd, INT(1), {0: 0}, 100)
+    progress = meter('METER_Progress', 700, 8, color=ACCENT, binding=no_len(bind_meter(INT(0), INT(1))))
     times = panel('PAN_Times', [
-        label('TXT_Elapsed', ' ', 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT'), color=GRAY, size=30, binding=bind('RawText', INT(0), time=True)),
-        label('TXT_Remaining', ' ', 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_RIGHT'), color=GRAY, size=30, binding=bind('RawText', INT(1), time=True))],
+        label('TXT_Elapsed', ' ', 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_LEFT'), color=GRAY, size=30, binding=no_len(bind('RawText', INT(0), time=True))),
+        label('TXT_Remaining', ' ', 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_RIGHT'), color=GRAY, size=30, binding=no_len(bind('RawText', INT(1), time=True)))],
         LP(700, ha='HALIGN_CENTER'))
-    transport = stack('STACK_Transport', [round_btn('FF_PREV', 150, skip_glyph(True, INK)),
-                                          round_btn('FF_PLAYPAUSE', 190, playpause(), bg=ACCENT),
-                                          round_btn('FF_NEXT', 150, skip_glyph(False, INK))],
-                      LP(ha='HALIGN_CENTER', m=(0, 4, 0, 0)), horizontal=True, padding=56, behaviors=[row_nav()])
+    # transport: shuffle, previous, play / pause, next. INT(5): 1 FruityMusic's music (shuffle: the accent while on);
+    # a game station: 0 no shuffle, 2 / 3 station shuffle (Settings) off / on: its button, the accent while on
+    def shuf_glyph(name, on_bind, off_bind):
+        return panel('PAN_%sGlyph' % name, [image('IMG_%sOff' % name, app.picture(glyph('shuffle'), 128, fit=True), CENTER(52, 52), color=DIM, binding=off_bind),
+                                            image('IMG_%sOn' % name, app.picture(glyph('shuffle'), 128, fit=True), CENTER(52, 52), color=ACCENT, binding=on_bind)], CENTER())
+    shuf = shuf_glyph('Shuf', bind_alpha(STATE, {v: 100 for v in SHUF_ON}, default=0), bind_alpha(STATE, {v: 100 for v in SHUF_OFF}, default=0))
+    hop = shuf_glyph('Hop', bind_alpha(INT(5), {3: 100}, default=0), bind_alpha(INT(5), {3: 0}, default=100))
+    shuffles = stack('STACK_Shuffle', [shown_btn('FF_SHUFFLE', 84, shuf, INT(5), 1),
+                                       shown_btn('FF_HOPBTN', 84, hop, INT(5), 2, op='GREATER_EQUAL')],
+                     LP(ha='HALIGN_CENTER'), horizontal=True, padding=0, behaviors=[row_nav()])   # (above the transport; one at a time)
+    transport = stack('STACK_Transport', [round_btn('FF_PREV', 130, skip_glyph(True, INK)),   # (a game station: the station before / after)
+                                          round_btn('FF_PLAYPAUSE', 170, playpause(), bg=ACCENT),
+                                          round_btn('FF_NEXT', 130, skip_glyph(False, INK))],
+                      LP(ha='HALIGN_CENTER', m=(0, 4, 0, 0)), horizontal=True, padding=36, behaviors=[row_nav()])
     status = label('TXT_Status', ' ', 'WIDGET_SUBHEADER_TEXT', LP(700, ha='HALIGN_CENTER'), color=GRAY, size=28,
                    behaviors=[marquee()], halign='CENTER', binding=bind_text(TEXT(2)))
-    # shuffle (the accent while on) and the volume on foot, in a cell each
-    shuf_look = panel('PAN_Shuffle', [image('IMG_Shuf%d' % i, app.picture(glyph('shuffle'), 128, fit=True), LP(pt(18), pt(18), ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)),
-                                            color=c, binding=bind_alpha(STATE, {v: 100 for v in on}, default=0)) for i, (c, on) in enumerate([(DIM, SHUF_OFF), (ACCENT, SHUF_ON)])], FILL())
-    shuf = cell('CELL_Shuffle', 'Shuffle', behaviors=[focusable(), selectable(event('FF_SHUFFLE'))], extra=[shuf_look])
-    vol = boxed('Vol', stepper('Volume', 'FF_VOL', 'Volume on foot', binding=bind_text(TEXT(4)), w=W - 2 * X, h=pt(46), vw=200))
-    rows = group('NowRows', [shuf, vol])
-    return stack('STACK_Now', [art, title, artist, progress, times, transport, status, rows], LP(), padding=6)
+    # the station and the on-foot volume: a pill each, Left / Right change them
+    pills = stack('STACK_Pills', [pill('Station', 'FF_STATION', bind_text(TEXT(6)), '\u2039', '\u203a'),
+                                  pill('Volume', 'FF_VOL', bind_text(TEXT(4)), '\u2212', '+')],
+                  LP(ha='HALIGN_CENTER', m=(0, 8, 0, 0)), padding=14, behaviors=[nav(None)])
+    return stack('STACK_Now', [art, title, artist, progress, times, shuffles, transport, status, pills], LP(), padding=6)
 
 # ---- lists (Browse, Up Next, Radio, Sources): ROWS focusable rows over three text columns ----
 def list_rows(add, n=ROWS):
@@ -271,25 +336,44 @@ def switch_cell(name, text_, ev, on, sep=True, static=None):
     sw = switch('Sw', (lambda: bind_alpha(STATE, {v: 100 for v in on}, default=0)) if static is None else (lambda: bind_alpha(STATE, {}, default=100 if static else 0)),
                 on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
     return cell('CELL_' + name, text_, sep=sep, behaviors=[focusable(), selectable(event(ev)), adjustable(ev)], extra=[sw])
+def hop_cell():
+    """Station shuffle: on a game station, a new station when each song ends (Now Playing's shuffle button turns it off / on)."""
+    sw = switch('SwHop', lambda: bind_alpha(INT(6), {1: 100, 3: 100}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
+    return cell('CELL_Hop', 'Station shuffle', behaviors=[focusable(), selectable(event('FF_HOP')), adjustable('FF_HOP')], extra=[sw],
+                sub_binding=bind_text(TEXT(7)))
+def split_cell():
+    """Separate on-foot and vehicle volume (INT(6) bit 1): Now Playing's Volume pill is the level of where you are."""
+    sw = switch('SwSplit', lambda: bind_alpha(INT(6), {2: 100, 3: 100}, default=0), on_color=ACCENT, lp=LP(96, 56, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X, 0)))
+    return cell('CELL_SplitVol', 'Separate vehicle volume', behaviors=[focusable(), selectable(event('FF_SPLITVOL')), adjustable('FF_SPLITVOL')], extra=[sw])
+# Where it plays: the value box holds the longest choice ("TV + Controller" is ~380 wide at pt(17): a 300 box cut it to
+# "TV + Contro..."). Between the title and the keys there's room for ~360, so these values are a size smaller.
+OUT_VW, OUT_SIZE = 360, pt(15)
+assert text_w('TV + Controller', OUT_SIZE) <= OUT_VW, 'where-it-plays values: widen OUT_VW or shrink OUT_SIZE'
+assert X + text_w('In a vehicle', pt(17)) + 16 <= W - (X + 56 + OUT_VW + 56), 'where-it-plays values: the box runs into the title'
 def car_row():
     """In a vehicle: TV, TV + Controller, Controller (three labels shown by STATE bits 5 and 7, inside the stepper)."""
     choices = [('Tv', 'TV', [v for v in V8 if not v & 32]), ('Both', 'TV + Controller', [v for v in V8 if v & 32 and not v & 128]),
                ('Pad', 'Controller', [v for v in V8 if v & 32 and v & 128])]
-    labels = [label('TXT_CarOut%s' % n, t, 'WIDGET_SUBHEADER_TEXT', LP(300, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, 76, 0)),
-                    color=INK, size=34, halign='CENTER', binding=bind_alpha(STATE, {v: 100 for v in on}, default=0)) for n, t, on in choices]
-    return stepper('CarOut', 'FF_PADCAR', 'In a vehicle', text=' ', vw=300, w=W - 2 * X, minus='‹', plus='›', extra=labels)
+    labels = [label('TXT_CarOut%s' % n, t, 'WIDGET_SUBHEADER_TEXT', LP(OUT_VW, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X + 56, 0)),
+                    color=GRAY, size=OUT_SIZE, halign='CENTER', binding=bind_alpha(STATE, {v: 100 for v in on}, default=0)) for n, t, on in choices]
+    return cstep('CarOut', 'FF_PADCAR', 'In a vehicle', vw=OUT_VW, size=OUT_SIZE, minus='‹', plus='›', extra=labels)
 @app.page(SETTINGS)
 def settings():
-    plays = [boxed('Foot', stepper('FootOut', 'FF_FOOTOUT', 'On foot', binding=bind_text(TEXT(5)), vw=300, w=W - 2 * X, minus='‹', plus='›')),
-             hair('RECT_Sep'), boxed('Car', car_row()), hair('RECT_Sep'),
-             panel('BOX_Delay', [rect('RECT_Cell', color=CELL, lp=FILL()),
-                                 slider('Delay', 'FF_SYNC', 'Controller delay', INT(0), INT(1), binding=bind_text(TEXT(4)), hint='Tap for 1 ms · hold to go faster')], LP(h=pt(70)))]
+    volume = [cstep('Master', 'FF_MASTER', 'TV', binding=bind_text(TEXT(6)), vw=OUT_VW, size=OUT_SIZE), hair('RECT_Sep'),
+              cstep('PadVol', 'FF_PADVOL', 'Controller', binding=bind_text(TEXT(8)), vw=OUT_VW, size=OUT_SIZE), hair('RECT_Sep'),
+              split_cell()]
+    plays = [cstep('FootOut', 'FF_FOOTOUT', 'On foot', binding=bind_text(TEXT(5)), vw=OUT_VW, size=OUT_SIZE, minus='‹', plus='›'),
+             hair('RECT_Sep'), car_row(), hair('RECT_Sep'),
+             cslider('Delay', 'FF_SYNC', 'Controller delay', INT(0), INT(1), binding=bind_text(TEXT(4)), hint='Tap for 1 ms · hold to go faster')]
     app_rows = [switch_cell('Triangle', 'Triangle opens FruityMusic', 'FF_TRIANGLE', TRI_ON),
                 switch_cell('Widget', 'Home screen widget', 'FF_WIDGET', WIDGET_ON),
+                hop_cell(),
                 switch_cell('Dark', 'Dark mode', 'FF_DARK', None, sep=False, static=DARK_ON)]
     about = [cell('CELL_Sources', 'Music sources', chevron=True, behaviors=[focusable(), selectable(goto(SOURCES))], sub_binding=bind_text(TEXT(2))),
              cell('CELL_About', 'About FruityMusic', value='v' + app.version, chevron=True, sep=False, behaviors=[focusable(), selectable(goto(ui.ABOUT))])]
-    return stack('STACK_Settings', [header('Where the music plays'), group('Plays', plays), header('App'), group('App', app_rows),
+    return stack('STACK_Settings', [header('Where the music plays'), group('Plays', plays), header('Volume'), group('Volume', volume),
+                                    footnote('TV: the game\'s Overall level (all of the game\'s sound). Controller: the radio on the controller\'s speaker. Separate vehicle volume: Now Playing\'s Volume is the level of where you are, on foot or in a vehicle.'),
+                                    header('App'), group('App', app_rows),
                                     header('FruityMusic'), group('About', about)], LP(), padding=0)
 
 # ---- Sources: a row each (Cross: on / off), then sign-in in the PS5 browser ----
