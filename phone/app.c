@@ -19,7 +19,11 @@
 
 #define ROWS 6          // layout.py ROWS
 #define SRC_ROWS 3      // Sources: list_rows(False, 3)
-enum { P_NOW, P_LIBRARY, P_BROWSE, P_UPNEXT, P_RADIO, P_SETTINGS, P_SOURCES };   // layout.py pages
+#define ALBUM_ROWS 5    // layout.py ALBUM_ROWS (an album page: its head over the rows)
+enum { P_NOW, P_LIBRARY, P_UPNEXT, P_RADIO, P_SETTINGS, P_SOURCES, P_ARTISTS, P_ABOUT, P_ALBUMS, P_SONGS, P_ARTIST, P_ALBUM,
+       P_ARTALBUM, NPAGE };   // layout.py pages (all there: page n = index n, as PHONE_EV_PAGE and phone_page count)
+#define BROWSING(p) ((p) == P_ARTISTS || (p) == P_ALBUMS || (p) == P_SONGS || (p) == P_ARTIST || (p) == P_ALBUM || (p) == P_ARTALBUM)
+#define ALBUMPAGE(p) ((p) == P_ALBUM || (p) == P_ARTALBUM)
 // a row is two lines: the title (text 2, white), then the artist (text 3, grey, a label under the first). The cuts keep
 // a page under the 511 bytes of a text: 7 x (48 + 10 of line breaks) + the range line, 7 x (40 + 10)
 #define TITLE_CHARS 24
@@ -87,13 +91,9 @@ static void speaker_poll(void) {
 }
 static const char *src_name(const char *id) {
     return !strcmp(id, "jellyfin") ? "Jellyfin" : !strcmp(id, "plex") ? "Plex" : !strcmp(id, "local") ? "Local files" : id; }
-// the Library's views: Songs, Albums, Artists; inside an artist (its albums) or an album (its tracks) the first row goes back
-static int g_view = 1;                          // 0 artists, 1 albums, 2 songs (the Library's cells, in order)
-static int g_in_art = -1, g_in_alb = -1;        // the artist / album shown inside (-1: none)
-static int g_off_art, g_off_top;                // the offsets to go back to: the artist's albums, the top list
-static char g_art_name[64], g_alb_name[64];
-static const char *lib_view_name(void) {   // the Browse page's title
-    return g_in_alb >= 0 ? g_alb_name : g_in_art >= 0 ? g_art_name : g_view == 0 ? "Artists" : g_view == 1 ? "Albums" : "Songs"; }
+// the artist / album the Artist and Album pages show (set from the row pressed, then phone_page opens the page)
+static int g_art = -1, g_alb = -1;
+static char g_art_name[64], g_alb_name[64], g_alb_by[96];
 static void src_summary(char *sv, size_t n) {   // "Jellyfin 2397 · Plex 4 · Local files 4"
     static char r[1400]; size_t o = 0; sv[0] = 0;
     if (radio_cmd("src", r, sizeof r) || !r[0]) { snprintf(sv, n, "The radio is not running"); return; }
@@ -108,7 +108,8 @@ static void page_texts(void) {   // the slots shared between pages (layout.py: w
     char v[300];
     if (g_page == P_NOW) { phone_text(2, g_status); snprintf(v, sizeof v, "%d%%", g_vol); phone_text(4, v); }
     else if (g_page == P_LIBRARY) { src_summary(v, sizeof v); phone_text(2, v); }
-    else if (g_page == P_BROWSE) phone_text(4, lib_view_name());
+    else if (g_page == P_ARTIST) phone_text(4, g_art_name);
+    else if (ALBUMPAGE(g_page)) { phone_text(4, g_alb_name); phone_text(6, g_alb_name); phone_text(7, g_alb_by); }
     else if (g_page == P_SETTINGS) { phone_text(4, g_delay_tx); phone_text(5, g_footout); src_summary(v, sizeof v); phone_text(2, v); }
 }
 static int g_tri = 1;   // Triangle opens us (the switch on page 0)
@@ -157,12 +158,12 @@ static void now_playing(double t) {
 }
 
 // ---- the lists (Browse, Up Next, Radio, Sources): ROWS rows of texts 2 + 3, rows map to radio entries ----
-static int g_off[8], g_total;
+static int g_off[NPAGE], g_total;
 // row i: 'q' queue entry / 'o' track (index) / 'a' album / 'r' artist / 't' an album's track (g_idx: the track,
-// g_pos_in: its place in the album) / 'b' back / 's' station / 'S' source (g_idx: its line in "src"), 0 = empty
+// g_pos_in: its place in the album) / 's' station / 'S' source (g_idx: its line in "src"), 0 = empty
 static char g_kind[ROWS]; static int g_idx[ROWS], g_pos_in[ROWS];
 static char g_src_id[ROWS][16]; static int g_src_on[ROWS];
-static char g_name[ROWS][64];   // an album / artist row's name (the Back row's text once opened)
+static char g_name[ROWS][64], g_name2[ROWS][96];   // an album / artist row's two lines (the page it opens shows them)
 static size_t prefix(const char *s, size_t chars, size_t bytes) {   // bytes of the longest prefix of whole UTF-8
     size_t k = 0, c = 0, best = 0;                                     // characters within both limits
     for (;; k++) {
@@ -236,29 +237,22 @@ static void sources_refresh(void) {   // Sources: a row per source, "On · <stat
 static void list_refresh(void) {   // text 2: titles (white), text 3: artists (grey); two labels over each other, a
     if (g_page == P_RADIO) { stations_refresh(); phone_text(5, " "); return; }   // blank line in each where the other has text (row i = lines 2i, 2i + 1)
     if (g_page == P_SOURCES) { sources_refresh(); return; }
-    if (g_page != P_UPNEXT && g_page != P_BROWSE) return;
+    if (g_page != P_UPNEXT && !BROWSING(g_page)) return;
     char cmd[48], r[1500], ti[512], ar[512], rt[64]; size_t o = 0, q = 0, w = 0;   // rt: text 5, the right column ("›")
-    int back = g_page == P_BROWSE && (g_in_alb >= 0 || g_in_art >= 0), per = ROWS - back, off = g_off[g_page];
-    if (g_page == P_UPNEXT) snprintf(cmd, sizeof cmd, "upnext %d %d", off, ROWS);
-    else if (g_in_alb >= 0) snprintf(cmd, sizeof cmd, "album %d %d %d", g_in_alb, off, per);
-    else if (g_in_art >= 0) snprintf(cmd, sizeof cmd, "albums %d %d %d", off, per, g_in_art);
-    else snprintf(cmd, sizeof cmd, "%s %d %d", g_view == 0 ? "artists" : g_view == 1 ? "albums" : "lib", off, per);
+    int per = ALBUMPAGE(g_page) ? ALBUM_ROWS : ROWS, off = g_off[g_page], i = 0;
+    switch (g_page) {
+    case P_UPNEXT: snprintf(cmd, sizeof cmd, "upnext %d %d", off, per); break;
+    case P_ARTISTS: snprintf(cmd, sizeof cmd, "artists %d %d", off, per); break;
+    case P_ALBUMS: snprintf(cmd, sizeof cmd, "albums %d %d", off, per); break;
+    case P_SONGS: snprintf(cmd, sizeof cmd, "lib %d %d", off, per); break;
+    case P_ARTIST: snprintf(cmd, sizeof cmd, "albums %d %d %d", off, per, g_art); break;
+    default: snprintf(cmd, sizeof cmd, "album %d %d %d", g_alb, off, per);
+    }
     memset(g_kind, 0, sizeof g_kind);
     if (radio_cmd(cmd, r, sizeof r) || !r[0]) { phone_text(2, "The radio is not running"); phone_text(3, " "); phone_text(5, " "); return; }
     g_total = atoi(r);
-    int i = 0;
-    if (back) {   // the way out: "< Artist" (an album opened from an artist) / "< Albums" / "< Artists"
-        char t[96], ta[TITLE_BYTES + 4], aa[ARTIST_BYTES + 4];
-        snprintf(t, sizeof t, "\xe2\x80\xb9 %s", g_in_alb >= 0 && g_in_art >= 0 ? g_art_name : g_view == 0 ? "Artists" : "Albums");
-        cut(ta, t, TITLE_CHARS, TITLE_BYTES); cut(aa, g_in_alb >= 0 ? g_alb_name : g_art_name, ARTIST_CHARS, ARTIST_BYTES);
-        g_kind[0] = 'b';
-        o += (size_t)snprintf(ti + o, sizeof ti - o, "%s~n~ ", ta);
-        q += (size_t)snprintf(ar + q, sizeof ar - q, " ~n~%s", aa);
-        w += (size_t)snprintf(rt + w, sizeof rt - w, " ~n~ ");
-        i = 1;
-    }
     char *p = strchr(r, '\n');
-    for (; p && i < ROWS; i++) {
+    for (; p && i < per; i++) {
         char *e = p + 1, *nl = strchr(e, '\n'); if (nl) *nl = 0;
         char *tab = strchr(e, '\t'), ta[TITLE_BYTES + 4] = " ", aa[ARTIST_BYTES + 4] = " ";
         char *tab2 = tab ? strchr(tab + 1, '\t') : NULL;
@@ -269,7 +263,7 @@ static void list_refresh(void) {   // text 2: titles (white), text 3: artists (g
             if (e[0] == 't') { g_pos_in[i] = atoi(e + 1); const char *sp = strchr(e, ' '); g_idx[i] = sp ? atoi(sp + 1) : -1; }
             else g_idx[i] = atoi(e + 1);
             clean(l1, tab + 1, sizeof l1); clean(l2, tab2 + 1, sizeof l2);
-            snprintf(g_name[i], sizeof g_name[i], "%s", l1);
+            snprintf(g_name[i], sizeof g_name[i], "%s", l1); snprintf(g_name2[i], sizeof g_name2[i], "%s", l2);
             cut(ta, l1, TITLE_CHARS, TITLE_BYTES); cut(aa, l2[0] ? l2 : " ", ARTIST_CHARS, ARTIST_BYTES);
         }
         o += (size_t)snprintf(ti + o, sizeof ti - o, "%s%s~n~ ", i ? "~n~" : "", ta);
@@ -277,29 +271,24 @@ static void list_refresh(void) {   // text 2: titles (white), text 3: artists (g
         if (w < sizeof rt - 12) w += (size_t)snprintf(rt + w, sizeof rt - w, "%s%s~n~ ", i ? "~n~" : "", g_kind[i] == 'a' || g_kind[i] == 'r' ? "\xe2\x80\xba" : " ");
         p = nl; if (o >= sizeof ti - 1 || q >= sizeof ar - 1) break;
     }
-    if (!g_total && i == back) {
-        o += (size_t)snprintf(ti + o, sizeof ti - o, "%s%s~n~ ", back ? "~n~" : "", g_page == P_UPNEXT ? "Nothing up next" : "No music yet: see Sources in the Library");
-        q += (size_t)snprintf(ar + q, sizeof ar - q, "%s ~n~ ", back ? "~n~" : ""); i++;
+    if (!g_total && !i) {
+        o += (size_t)snprintf(ti + o, sizeof ti - o, "%s~n~ ", g_page == P_UPNEXT ? "Nothing up next" : "No music yet: see Sources in the Library");
+        q += (size_t)snprintf(ar + q, sizeof ar - q, " ~n~ "); i++;
     }
-    for (; i < ROWS && o < sizeof ti - 8; i++) o += (size_t)snprintf(ti + o, sizeof ti - o, "%s ~n~ ", i ? "~n~" : "");
+    for (; i < per && o < sizeof ti - 8; i++) o += (size_t)snprintf(ti + o, sizeof ti - o, "%s ~n~ ", i ? "~n~" : "");
     int a = off + 1, b = off + per; if (b > g_total) b = g_total;
     if (g_total && o < sizeof ti - 24) snprintf(ti + o, sizeof ti - o, "~n~~n~%d\xe2\x80\x93%d of %d", a, b, g_total);
     phone_text(2, ti); phone_text(3, q ? ar : " "); phone_text(5, w ? rt : " ");
 }
-static void lib_open(char kind, int idx, const char *name) {   // into an artist / album, or back out
-    if (kind == 'r') { g_off_top = g_off[P_BROWSE]; g_in_art = idx; snprintf(g_art_name, sizeof g_art_name, "%s", name); g_off[P_BROWSE] = 0; }
-    else if (kind == 'a') {
-        if (g_in_art >= 0) g_off_art = g_off[P_BROWSE]; else g_off_top = g_off[P_BROWSE];
-        g_in_alb = idx; snprintf(g_alb_name, sizeof g_alb_name, "%s", name); g_off[P_BROWSE] = 0;
-    } else if (kind == 'b') {
-        if (g_in_alb >= 0) { g_in_alb = -1; g_off[P_BROWSE] = g_in_art >= 0 ? g_off_art : g_off_top; }
-        else { g_in_art = -1; g_off[P_BROWSE] = g_off_top; }
-    }
-    list_refresh(); page_texts();   // (the title: the artist / album)
+static void lib_open(int i) {   // an artist / album row: its page (the radio's lists are read once it is on screen)
+    if (g_kind[i] == 'r') { g_art = g_idx[i]; snprintf(g_art_name, sizeof g_art_name, "%s", g_name[i]); g_off[P_ARTIST] = 0; phone_page(P_ARTIST); }
+    else { g_alb = g_idx[i]; snprintf(g_alb_name, sizeof g_alb_name, "%s", g_name[i]); snprintf(g_alb_by, sizeof g_alb_by, "%s", g_name2[i]);
+           int pg = g_page == P_ARTIST ? P_ARTALBUM : P_ALBUM; g_off[pg] = 0; phone_page(pg); }
+    phone_log("open %s %d (%s)", g_kind[i] == 'r' ? "artist" : "album", g_idx[i], g_name[i]);
 }
 static void page_move(int by) {
-    if (g_page != P_BROWSE && g_page != P_UPNEXT && g_page != P_RADIO) return;
-    int per = g_page == P_BROWSE && (g_in_alb >= 0 || g_in_art >= 0) ? ROWS - 1 : ROWS;   // (a Back row takes one)
+    if (!BROWSING(g_page) && g_page != P_UPNEXT && g_page != P_RADIO) return;
+    int per = ALBUMPAGE(g_page) ? ALBUM_ROWS : ROWS;
     if (by == ROWS || by == -ROWS) by = by > 0 ? per : -per;
     int off = g_off[g_page] + by;
     if (off > g_total - 1) off = (g_total - 1) / per * per;
@@ -328,7 +317,7 @@ void app_event(int ev) {
     char st[600] = {0}, c[32];
     int left = PHONE_EV_IS_LEFT(ev);
     if (left) ev &= ~PHONE_EV_LEFT;   // Left on a switch row flips it like Right / Cross (value rows: the other way)
-    if (ev >= PHONE_EV_PAGE(0) && ev < PHONE_EV_PAGE(8)) {          // a page came on screen: its list in text 2
+    if (ev >= PHONE_EV_PAGE(0) && ev < PHONE_EV_PAGE(NPAGE)) {          // a page came on screen: its list in text 2
         g_page = ev - PHONE_EV_PAGE(0); phone_log("page %d", g_page); list_refresh(); page_texts(); return;
     }
     switch (ev) {
@@ -336,6 +325,9 @@ void app_event(int ev) {
         radio_cmd(!strncmp(st, "paused", 6) ? "resume" : "pause", NULL, 0); phone_log("play/pause (was: %.60s)", st[0] ? st : "no reply"); break;
     case EV_FF_NEXT: case PHONE_EV_CARD_NEXT: radio_cmd("next", NULL, 0); break;
     case EV_FF_PREV: case PHONE_EV_CARD_PREV: radio_cmd("prev", NULL, 0); break;
+    case EV_FF_PLAYALL: case EV_FF_QUEUEALL:   // an album page's Play / Add to Up Next
+        if (g_alb < 0) break;
+        snprintf(c, sizeof c, ev == EV_FF_PLAYALL ? "playalbum %d 0" : "enqueuealbum %d", g_alb); radio_cmd(c, NULL, 0); phone_log("%s", c); break;
     case EV_FF_SHUFFLE: radio_cmd("shuffle", NULL, 0); g_off[P_UPNEXT] = 0; break;
     case EV_FF_DARK:    // light / dark (layout.py's variant 1: light)
         g_light = !g_light; phone_variant(g_light); phone_log("%s mode", g_light ? "light" : "dark");
@@ -378,11 +370,6 @@ void app_event(int ev) {
     default: {
         static const int row_ev[ROWS] = {EV_FF_ROW0, EV_FF_ROW1, EV_FF_ROW2, EV_FF_ROW3, EV_FF_ROW4, EV_FF_ROW5};
         static const int add_ev[ROWS] = {EV_FF_ADD0, EV_FF_ADD1, EV_FF_ADD2, EV_FF_ADD3, EV_FF_ADD4, EV_FF_ADD5};
-        if (g_page == P_LIBRARY) {   // Artists / Albums / Songs got the focus (on_focus): Browse opens on that view
-            for (int i = 0; i < 3; i++) if (ev == row_ev[i] && (g_view != i || g_in_art >= 0 || g_in_alb >= 0)) {
-                g_view = i; g_in_art = g_in_alb = -1; g_off[P_BROWSE] = 0; }
-            return;
-        }
         for (int i = 0; i < ROWS; i++) {
             if (ev == row_ev[i] && g_kind[i] == 's') {   // Radio: tune the vehicle's radio to it
                 char r[64] = "";
@@ -397,9 +384,9 @@ void app_event(int ev) {
                 snprintf(c, sizeof c, "%s %s", g_src_on[i] ? "srcoff" : "srcon", g_src_id[i]); radio_cmd(c, st, sizeof st);
                 radio_cmd("reload", NULL, 0); phone_log("%s: %s", c, st); break;
             }
-            if (ev == row_ev[i] && strchr("bar", g_kind[i]) && g_kind[i]) { lib_open(g_kind[i], g_idx[i], g_name[i]); return; }
+            if (ev == row_ev[i] && (g_kind[i] == 'a' || g_kind[i] == 'r')) { lib_open(i); return; }
             if (ev == row_ev[i] && g_kind[i] == 't') {   // an album's track: the album from there
-                snprintf(c, sizeof c, "playalbum %d %d", g_in_alb, g_pos_in[i]); radio_cmd(c, NULL, 0); phone_log("%s", c); break;
+                snprintf(c, sizeof c, "playalbum %d %d", g_alb, g_pos_in[i]); radio_cmd(c, NULL, 0); phone_log("%s", c); break;
             }
             if (ev == add_ev[i] && g_kind[i] == 'a') { snprintf(c, sizeof c, "enqueuealbum %d", g_idx[i]); radio_cmd(c, NULL, 0); phone_log("%s", c); break; }
             if (ev == add_ev[i] && g_kind[i] == 't' && g_idx[i] >= 0) { snprintf(c, sizeof c, "enqueue %d", g_idx[i]); radio_cmd(c, NULL, 0); phone_log("%s", c); break; }

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """FruityMusic: the radio's remote (a FruitBasket app: FruitBasket/docs/apps.md), after the iOS 7 Music app (as
 FruitBasket after Cydia): an icon tab bar, a nav bar with the page's title, grouped tables. Dark, or light (the variant).
-Pages: tabs 0 Now Playing, 1 Library, 3 Up Next, 4 Radio; 2 Browse (from the Library: Artists / Albums / Songs, an
-artist's albums, an album's tracks: app.c switches what it lists), 5 Settings (top right), 6 Sources.
+Pages (FruitBasket 0.2.0: 13 of them; page n is index n, app.c P_*): tabs 0 Now Playing, 1 Library, 2 Up Next, 3 Radio;
+4 Settings (top right), 5 Sources; from the Library 6 Artists, 8 Albums, 9 Songs; 10 an artist (its albums: app.c opens it
+with phone_page), 11 an album (its tracks), 12 the same from an artist (so Back goes there); 7 About.
 Values (app.c):
   INT(0) / INT(1): the track's elapsed / length ms (Settings: the controller delay and its max)
   INT(2) (STATE): bit 0 playing, 1 shuffle, 2 Triangle opens us, 3 the home screen widget, 4 radio on foot, 5 the controller in
@@ -10,7 +11,8 @@ Values (app.c):
   TEXT(0) title, TEXT(1) artist (also the home screen card's)
   lists (Browse, Up Next, Radio, Sources): TEXT(2) the rows' first lines (white), TEXT(3) their second lines (gray), TEXT(5)
          the right column (a track's length, >, "Playing"); "~n~" between lines, the range line under the rows
-  Now Playing: TEXT(2) where it plays, TEXT(4) the volume; Library: TEXT(2) what the sources have; Browse: TEXT(4) its title;
+  Now Playing: TEXT(2) where it plays, TEXT(4) the volume; Library: TEXT(2) what the sources have; an artist / album: TEXT(4)
+         its title; an album: TEXT(6) its name, TEXT(7) artist · tracks;
   Settings: TEXT(2) the sources, TEXT(4) the controller delay, TEXT(5) on foot's output"""
 import os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -38,8 +40,13 @@ V8 = range(256)
 def bit(b, on=True): return [v for v in V8 if bool(v & b) == on]
 PLAYING, PAUSED, SHUF_ON, SHUF_OFF, TRI_ON, WIDGET_ON = bit(1), bit(1, False), bit(2), bit(2, False), bit(4), bit(8)
 
-NOW, LIBRARY, BROWSE, UPNEXT, RADIO, SETTINGS, SOURCES = 0, 1, 2, 3, 4, 5, 6
-TITLES = {NOW: 'Now Playing', LIBRARY: 'Library', UPNEXT: 'Up Next', RADIO: 'Radio', SETTINGS: 'Settings', SOURCES: 'Sources'}
+NOW, LIBRARY, UPNEXT, RADIO, SETTINGS, SOURCES, ARTISTS, ALBUMS, SONGS, ARTIST, ALBUM, ARTALBUM = 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12
+assert ui.ABOUT == 7
+TITLES = {NOW: 'Now Playing', LIBRARY: 'Library', UPNEXT: 'Up Next', RADIO: 'Radio', SETTINGS: 'Settings', SOURCES: 'Sources',
+          ARTISTS: 'Artists', ALBUMS: 'Albums', SONGS: 'Songs'}
+UNDER_LIBRARY = [ARTISTS, ALBUMS, SONGS, ARTIST, ALBUM, ARTALBUM, SOURCES]
+PARENTS = {ARTISTS: LIBRARY, ALBUMS: LIBRARY, SONGS: LIBRARY, ARTIST: ARTISTS, ALBUM: ALBUMS, ARTALBUM: ARTIST, SETTINGS: UP, SOURCES: UP}
+BACK_TEXT = {ARTISTS: 'Library', ALBUMS: 'Library', SONGS: 'Library', ARTIST: 'Artists', ALBUM: 'Albums', ARTALBUM: 'Artist'}
 TABS = [(NOW, 'Now Playing', 'now'), (LIBRARY, 'Library', 'library'), (UPNEXT, 'Up Next', 'upnext'), (RADIO, 'Radio', 'radio')]
 TAB_H = pt(49)
 ROWS = 6                      # list rows (app.c ROWS)
@@ -81,7 +88,7 @@ def glyph(kind):
 def tab_bar():
     w = W // len(TABS); items = []
     for i, (page, name, kind) in enumerate(TABS):
-        cur = [page] + ([BROWSE, SOURCES] if page == LIBRARY else [])
+        cur = [page] + (UNDER_LIBRARY if page == LIBRARY else [])
         def look(on): return [image('IMG_Tab', app.picture(glyph(kind), 128, fit=True), LP(pt(28), pt(28), ha='HALIGN_CENTER', m=(0, pt(5), 0, 0)), color=ACCENT if on else TAB_GRAY),
                               label('TXT_Tab', name, 'WIDGET_SUBHEADER_TEXT', LP(ha='HALIGN_CENTER', va='VALIGN_BOTTOM', m=(0, 0, 0, pt(3))), color=ACCENT if on else TAB_GRAY, size=pt(10))]
         on = panel('PAN_On', look(True), FILL(), binding=bind_alpha(PAGE(), {p: 100 for p in cur}, default=0))
@@ -100,12 +107,14 @@ def nav_btn(name, text_, beh, left=True, chevron=False):
     return stack('STACK_Bar', [btn], LP(ha='HALIGN_LEFT' if left else 'HALIGN_RIGHT', va='VALIGN_CENTER', m=(pt(6), 0, 0, 0) if left else (0, 0, pt(6), 0)), horizontal=True, padding=0, behaviors=[row_nav()])
 def nav_items():
     n = app.current_page
-    if n == BROWSE:   # the title is what it lists (app.c: TEXT(4))
+    if n in (ARTIST, ALBUM, ARTALBUM):   # the artist / album (app.c: TEXT(4))
         title = label('TXT_Title', ' ', 'WIDGET_HEADER_TEXT', LP(W - 2 * pt(80), ha='HALIGN_CENTER', va='VALIGN_CENTER'), color=INK, size=44, halign='CENTER',
                       behaviors=[marquee()], binding=bind_text(TEXT(4)))
     else: title = label('TXT_Title', TITLES.get(n, 'About'), 'WIDGET_HEADER_TEXT', CENTER(), color=INK, size=44)
     out = [title]
-    if n in (BROWSE, SOURCES, SETTINGS, ui.ABOUT): out.append(nav_btn('Back', 'Library' if n == BROWSE else 'Back', [focusable(), selectable(UP)], chevron=True))
+    if n in PARENTS or n == ui.ABOUT:
+        up = PARENTS.get(n, UP)
+        out.append(nav_btn('Back', BACK_TEXT.get(n, 'Back'), [focusable(), selectable(UP if up == UP else goto(up))], chevron=True))
     else: out.append(nav_btn('Settings', 'Settings', page_link(SETTINGS, n), left=False))
     return out
 
@@ -139,9 +148,9 @@ app = App(name='FruityMusic', slug='fruitymusic', glyph='NOTIFICATION_HEADPHONES
           title=' ', header_style='WIDGET_HEADER_TEXT', header_color=INK, header_bg=CELL, background=lambda n: BG if n == NOW else BG,
           header_items=nav_items, footer_items=tab_bar, footer_height=TAB_H, tab_hotkey=len(TABS),
           about=ABOUT, credits=CREDITS, credits_color=GRAY, no_credits=(NOW,),
-          parents={BROWSE: LIBRARY, SETTINGS: UP, SOURCES: UP}, version='0.2',
+          parents=PARENTS, version='0.2',
           changes='FruityMusic: Plex and local files besides Jellyfin; albums and artists; a new look',
-          requires=[('FruityMusic radio', 'github.com/hadobedo/FruityFish')],
+          requires=[('FruityMusic radio', 'github.com/hadobedo/FruityFish')],   # (+ FruitBasket 0.2.0: the build adds it)
           depends=['fruitymusic_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityFish)
           description='Your music on the radio: Jellyfin, Plex, files on the console or a USB drive')
 
@@ -211,14 +220,30 @@ def list_rows(add, n=ROWS):
         return label(name, ' ', 'WIDGET_SUBHEADER_TEXT', LP(w or rw - 2 * X, ha='HALIGN_LEFT', va='VALIGN_TOP', m=(X, top, 0, 0)),
                      color=color, size=size, halign=ha, binding=bind_text(TEXT(t)))
     lst = panel('PAN_List', [rect('RECT_ListBg', color=CELL, lp=LP(W, ROW_H * n)), col, text('TXT_Rows', INK, 2), text('TXT_Rows2', GRAY, 3),
-                             text('TXT_Right', GRAY, 5, ha='RIGHT')], LP(W, ROW_H * n + (2 * LINE + 24 if n == ROWS else 0)))
+                             text('TXT_Right', GRAY, 5, ha='RIGHT')], LP(W, ROW_H * n + (2 * LINE + 24 if n > 3 else 0)))   # (the range line under a list)
     pg = stack('STACK_Paging', [stepper('Page', 'FF_PAGE', text='More', w=360, h=88, minus='‹', plus='›')], LP(ha='HALIGN_CENTER'),
                horizontal=True, padding=0, behaviors=[row_nav()])
     return [hair('RECT_ListTop'), lst, pg]
 
-@app.page(BROWSE)
-def browse():
-    return stack('STACK_Browse', list_rows(True), LP(m=(0, 8, 0, 0)), padding=0)
+# ---- the Library's lists: Artists, Albums, Songs; an artist's albums; an album's tracks (with Play / Add on top) ----
+def browse_page(name, add): return stack('STACK_' + name, list_rows(add), LP(m=(0, 8, 0, 0)), padding=0)
+for _p, _n, _add in ((ARTISTS, 'Artists', False), (ALBUMS, 'Albums', True), (SONGS, 'Songs', True), (ARTIST, 'Artist', True)):
+    app.page(_p)((lambda n, add: lambda: browse_page(n, add))(_n, _add))
+ALBUM_ROWS = 5                # (app.c ALBUM_ROWS: the album's head takes a row's room)
+def album_page():
+    p = app.current_page
+    def pill(ev, text_, bg):
+        return panel('BTN_%s_%d' % (ev, p), [rect('RECT_Hilite', color=HILITE, radius=44, lp=FILL(), binding=focus_binding()),
+                                              rect('RECT_Pill', color=bg, radius=36, lp=CENTER(300, 72)),
+                                              label('TXT_Pill', text_, 'WIDGET_SUBHEADER_TEXT', CENTER(), color='COLOR_PURE_WHITE' if bg == ACCENT else ACCENT, size=34)],
+                     LP(316, 88), [focusable(), selectable(event(ev))])
+    head = panel('PAN_AlbumHead', [rect('RECT_HeadBg', color=CELL, lp=FILL()),
+        label('TXT_AlbumName', ' ', 'WIDGET_HEADER_TEXT', LP(W - 2 * X, ha='HALIGN_LEFT', m=(X, 14, X, 0)), color=INK, size=44, behaviors=[marquee()], binding=bind_text(TEXT(6))),
+        label('TXT_AlbumBy', ' ', 'WIDGET_SUBHEADER_TEXT', LP(W - 2 * X, ha='HALIGN_LEFT', m=(X, 74, X, 0)), color=ACCENT, size=32, behaviors=[marquee()], binding=bind_text(TEXT(7))),
+        stack('STACK_AlbumBtns', [pill('FF_PLAYALL', 'Play', ACCENT), pill('FF_QUEUEALL', 'Add to Up Next', HILITE)], LP(ha='HALIGN_LEFT', va='VALIGN_BOTTOM', m=(X - 8, 0, 0, 10)),
+              horizontal=True, padding=16, behaviors=[row_nav()])], LP(W, 228))
+    return stack('STACK_Album', [head] + list_rows(True, ALBUM_ROWS), LP(m=(0, 8, 0, 0)), padding=0)
+app.page(ALBUM)(album_page); app.page(ARTALBUM)(album_page)
 
 @app.page(UPNEXT)
 def up_next():
@@ -229,13 +254,12 @@ def radio_page():
     """The game's radio stations (the wheel's order): Cross tunes the vehicle's radio (on foot: the on-foot radio)."""
     return stack('STACK_Radio', list_rows(False), LP(m=(0, 8, 0, 0)), padding=0)
 
-# ---- Library: what to browse (the cells tell app.c by their focus: FF_ROW0..2 on this page), the sources ----
-def on_focus(ev): return ITEM('uiFocusedScriptEventBehavior', V('Name', 'focus'), V('EventChannel', 'CELLPHONE'), V('HashParameter', event(ev)))
+# ---- Library: Artists, Albums, Songs (their pages), the sources ----
 @app.page(LIBRARY)
 def library():
-    def cat(i, name, last=False):
-        return cell('CELL_%s' % name, name, chevron=True, sep=not last, behaviors=[focusable(), on_focus('FF_ROW%d' % i), selectable(goto(BROWSE))])
-    browse_g = group('Browse', [cat(0, 'Artists'), cat(1, 'Albums'), cat(2, 'Songs', True)])
+    def cat(page, name, last=False):
+        return cell('CELL_%s' % name, name, chevron=True, sep=not last, behaviors=[focusable(), selectable(goto(page))])
+    browse_g = group('Browse', [cat(ARTISTS, 'Artists'), cat(ALBUMS, 'Albums'), cat(SONGS, 'Songs', True)])
     src = group('Src', [cell('CELL_Sources', 'Music sources', chevron=True, behaviors=[focusable(), selectable(goto(SOURCES))], sub_binding=bind_text(TEXT(2))),
                         cell('CELL_Refresh', 'Refresh library', sep=False, behaviors=[focusable(), selectable(event('FF_REFRESH'))])])
     return stack('STACK_Library', [header('Browse'), browse_g, header('Where the music comes from'), src,
