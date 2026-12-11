@@ -195,7 +195,9 @@ def round_btn(ev, size, content, bg=None, binding=None):
                  LP(size, size, va='VALIGN_CENTER'), [focusable(), selectable(event(ev))], binding=binding)
 def skip_glyph(back, color):
     tri = image('IMG_Tri', 'audio_play', CENTER(64, 64), color=color, flip=back)
-    bar = rect('RECT_Bar', color=color, radius=4, lp=CENTER(10, 52))
+    # the bar only for FruityMusic's songs (INT(4) even): a game station's arrows change the station, no track skip
+    # (a name each: a binding reaches only the first element of a name)
+    bar = rect('RECT_Bar' + ('Prev' if back else 'Next'), color=color, radius=4, lp=CENTER(10, 52), binding=bind_alpha(INT(4), {0: 100, 2: 100}, default=0))
     return stack('STACK_Glyph', [bar, tri] if back else [tri, bar], CENTER(), horizontal=True, padding=0)
 def playpause():
     # (Alpha on each bar: a StackPanel's own Alpha doesn't reach its children in the game, so the bars stayed drawn)

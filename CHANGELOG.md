@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- Game stations play on the controller on foot again (they stayed silent while your own music was paused).
+- On a game station, Prev / Next show plain arrows, since they change the station rather than skip a song.
+
 ## 0.2
 
 - **Renamed to FruityMusic.** (your settings carry over)

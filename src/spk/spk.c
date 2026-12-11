@@ -158,12 +158,14 @@ static void *thread(void *arg) {
         // the controller copy: in a vehicle as pad_car says; on foot a game station follows the on-foot output (as ours)
         int veh = pt_in_vehicle(), out = atomic_load(&g_out);
         int want = veh ? atomic_load(&g_padcar) > 0 : atomic_load(&g_foot) && (out & SPK_PAD);
-        int car = !foot && want && ((ours && in_car && !paused) || (!ours && (pt_game_car() || (!veh && pt_radio_on() && !paused))));
+        // a game station on foot: our player's pause doesn't apply (it is paused whenever a game station plays); the game's does
+        int gstop = ours ? paused : pt_game_paused();
+        int car = !foot && want && ((ours && in_car && !paused) || (!ours && (pt_game_car() || (!veh && pt_radio_on() && !gstop))));
         {   // between two clips the game station has no stream for 0.1..0.3 s: stay in the car mode (no flush) through it
             static double seen; struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1);
             double tn = t1.tv_sec + t1.tv_nsec / 1e9;
             if (car) seen = tn;
-            else if (!foot && want && pt_radio_on() && !paused && last_mode == 2 && tn - seen < 0.6) car = 1;
+            else if (!foot && want && pt_radio_on() && !gstop && last_mode == 2 && tn - seen < 0.6) car = 1;
         }
         int mode = foot ? 1 : car ? 2 : 0;
         int route = foot ? atomic_load(&g_out) : car ? SPK_PAD : 0;
