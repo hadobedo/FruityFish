@@ -27,6 +27,7 @@ void  game_station_restore(void);
 uint64_t game_tuned(void);
 uint64_t game_wheel_station(int idx);
 int   game_media(int *media, int *overall);   // Settings > Audio: Media and Overall (0..10); -1 unknown
+int   game_radio_duck(float *gain);           // in-world radio ducking, linear 0..1; -1 unavailable
 int   game_media_set(int level);           // Media (0..10): the radio everywhere, the TV; 0 ok   // the wheel's station idx (0: none)
 int   game_station_name(uint64_t st, char *name, size_t n);
 void  game_track_diag(void);

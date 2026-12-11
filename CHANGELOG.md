@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.2
+
+- Your music gets quieter under dialogue when you listen on foot or through the controller speaker.
+
 ## 0.2.1
 
 - **The radio can now update while you play!** Needs [FruitBasket 0.2.1](https://github.com/hadobedo/FruitBasket/releases/tag/v0.2.1).

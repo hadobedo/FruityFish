@@ -15,6 +15,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include "../radio/game.h"
 #include "../radio/passthru.h"
 #include "inject.h"
 #include "proto.h"
@@ -57,6 +58,11 @@ static int msg(uint32_t type, uint32_t len, const void *data) {   // header and 
     if (data) { memcpy(b + n, data, len); n += len; }
     for (size_t o = 0; o < n; ) { ssize_t k = send(g_fd, b + o, n - o, MSG_NOSIGNAL); if (k <= 0) return -1; o += (size_t)k; }
     return 0;
+}
+static int buffer_level(uint32_t *frames) {
+    if (!msg(SPK_STAT, 0, NULL) && recv(g_fd, frames, sizeof *frames, MSG_WAITALL) == sizeof *frames) return 0;
+    L("spk: no buffer reply");
+    return -1;
 }
 static void drop(void) { if (g_fd >= 0) close(g_fd); g_fd = -1; g_route = -1; g_sent_vol = -1; g_sent_padvol = -1; g_sent_sync = -100000; }
 
@@ -133,6 +139,9 @@ static void *thread(void *arg) {
     double retry_at = 0;
     int last_mode = -1, primed = 0;   // car: the service is primed with exactly PRIME frames of the newest tee audio
     double last_in = 0, last_msg = 0, stat_t = 0, log_t = 0;
+    double duck_poll = 0, duck_seen = 0;
+    float duck = 1.0f;
+    int duck_active = 0;
     long skip = 0, dropped = 0; uint32_t lvl_min = ~0u, lvl_max = 0;   // drift: frames still to drop, dropped, levels seen   // last_msg: the service drops a client silent for 3 s: keep it alive
     // The car's copy follows the car stereo's play position (passthru), 256 frames at a time. The service starts each
     // run with exactly PRIME frames (the newest; older dropped) so the controller sits a fixed time behind the car radio
@@ -172,6 +181,7 @@ static void *thread(void *arg) {
         if (mode != last_mode) {
             L("spk: %s", mode == 1 ? "on foot: playing through the speaker service" : mode == 2 ? (ours ? "in the car: copy to the controller" : veh ? "in the car: copy of the game station to the controller" : "on foot: copy of the game station to the controller") : "game radio only");
             last_mode = mode; primed = 0; atomic_store(&g_mode_now, mode);
+            duck_poll = 0;
             if (g_fd >= 0 && msg(SPK_FLUSH, 0, NULL)) drop();   // nothing of the last mode plays in this one
         }
         pt_tee(car);
@@ -195,9 +205,20 @@ static void *thread(void *arg) {
         if (g_fd < 0 && (now < retry_at || ensure())) { pt_divert(0); pt_tvmute(0); if (now >= retry_at) retry_at = now + 5; usleep(50000); continue; }
         if (now - last_msg > 1 && g_sent_vol >= 0) { if (msg(SPK_VOL, (uint32_t)g_sent_vol, NULL)) { drop(); continue; } last_msg = now; }
         if (route != g_route) { if (msg(SPK_ROUTE, (uint32_t)route, NULL)) { drop(); continue; } g_route = route; }
-        int vol = atomic_load(&g_vol) * 32768 / 100;
+        // Both service routes take PCM before the game's category gain. Apply it at the output ports so
+        // it also reaches audio already buffered by the service. The game's decoder feed stays upstream.
+        if (now - duck_poll >= 0.01) {
+            duck_poll = now;
+            if (!game_radio_duck(&duck)) {
+                duck_seen = now;
+                int active = duck < 0.99f;
+                if (active != duck_active) L("spk: radio duck %.3f", duck);
+                duck_active = active;
+            } else if (now - duck_seen >= 0.25) { duck = 1.0f; duck_active = 0; }
+        }
+        int vol = (int)((atomic_load(&g_vol) * 32768 / 100) * duck);
         if (vol != g_sent_vol) { if (msg(SPK_VOL, (uint32_t)vol, NULL)) { drop(); continue; } g_sent_vol = vol; }
-        int pv = atomic_load(&g_padvol); pv = pv < 0 ? vol : pv * 32768 / 100;
+        int pv = atomic_load(&g_padvol); pv = pv < 0 ? vol : (int)((pv * 32768 / 100) * duck);
         if (g_svc >= 7 && pv != g_sent_padvol) { if (msg(SPK_PADVOL, (uint32_t)pv, NULL)) { drop(); continue; } g_sent_padvol = pv; }
         int sync = atomic_load(&g_sync);
         if (car) { int d = atomic_load(&g_carlead) + (ours ? atomic_load(&g_ourlead) : 0) - sync - (PRIME - 1536) / 48; sync = d < 0 ? 0 : d > 500 ? -500 : -d; }   // the controller waits d
@@ -220,13 +241,20 @@ static void *thread(void *arg) {
         // excess from the copy (5 ms at a time, so a step is not heard).
         if (car && primed && g_svc >= 6 && now - stat_t >= 1) {
             stat_t = now; uint32_t lv = 0;
-            if (msg(SPK_STAT, 0, NULL) || recv(g_fd, &lv, 4, MSG_WAITALL) != 4) { L("spk: no buffer reply"); drop(); continue; }
+            if (buffer_level(&lv)) { drop(); continue; }
             if (lv < lvl_min) lvl_min = lv; if (lv > lvl_max) lvl_max = lv;
             if (lv > PRIME + 960 && !skip) skip = (long)lv - PRIME;
             if (now - log_t >= 30) {
                 L("spk: car copy buffer %u..%u ms (start %d ms), dropped %ld ms", lvl_min / 48, lvl_max / 48, PRIME / 48, dropped / 48);
                 log_t = now; lvl_min = ~0u; lvl_max = 0;
             }
+        }
+        // The direct feed can fill the service's entire ring. Keep its 100 ms startup buffer without
+        // letting PCM back-pressure delay port volume messages behind a blocked PCM write.
+        if (foot && g_svc >= 6 && pt_buffered() > 0) {
+            uint32_t buffered;
+            if (buffer_level(&buffered)) { drop(); continue; }
+            if (buffered >= 4800) { usleep(4000); continue; }
         }
         long n = foot ? pt_take(buf, 1024) : pt_tee_take(buf, 1024);
         if (car && skip > 0 && n > 1) {          // play this piece 0.5 % faster (k frames fewer, linear interpolation): a

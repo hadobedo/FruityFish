@@ -6,6 +6,7 @@
 // song-line blank, 32 bytes in the code segment's page padding) is the only code change; it is taken out again on
 // "stop". Addresses are runtime VAs (image at 0x400000) of PPSA38500 v01.002.001. Every "(game fact: ...)" below
 // was checked in the game code; NOTES.md lists the function and instructions for each.
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1264,6 +1265,63 @@ static int wheel_gate(int on);
 #define U_MEDIA     0x848
 #define LVL_MEDIA   0xB27A094ull
 #define LVL_OVERALL 0xB27A0A8ull   // (the listener's array: sfx, media, dialogue, music, ui, audio description, overall)
+
+// The game's post-mix radio gain, in dB. See NOTES.md for the category and Media slider paths.
+#define RADIO_MIX_CAT  0xB1A5E90ull
+#define MIX_CAT_COUNT  0xEB99768ull
+#define MIX_CAT_LEVELS 0xE1548D0ull
+#define MIX_SETTINGS   0xB2767B8ull
+#define MIX_MODIFIERS  0xE1B0408ull
+
+static uint64_t media_mix_gain(int radio_index) {
+    uint64_t scene = r64(MIX_SETTINGS), patches[16][2];
+    if (!scene || rd(scene + 0xd8, patches, sizeof patches)) return 0;
+    for (int i = 0; i < 16; i++) {
+        uint64_t patch = patches[i][0];
+        uint64_t asset = patch ? r64(patch + 0x20) : 0;
+        if (!asset || r32(asset + 0x19) != 0xc63ceff9u) continue;   // Media slider's mixer variable
+        uint32_t n = r32(patch + 0x14);
+        uint64_t entries = r64(patch + 0x18);
+        if (!entries || !n || n > 16) return 0;
+        for (uint32_t k = 0; k < n; k++) {
+            uint64_t mod = r64(entries + k * 0x68ull);
+            uint16_t index, slot;
+            if (!mod || rd(mod + 0x92, &index, 2) || index != radio_index || r32(mod) != 0) continue;
+            if (rd(mod + 0x8c, &slot, 2)) return 0;
+            uint64_t pool = r64(MIX_MODIFIERS), levels = pool ? r64(pool + 8) : 0;
+            return levels && slot < r32(pool + 0x20) ? levels + slot * 0x24ull : 0;
+        }
+    }
+    return 0;
+}
+
+// Speaker thread only. Refresh the addresses when the game rebuilds its mixer.
+int game_radio_duck(float *gain) {
+    static uint64_t radio_db, media_gain;
+    static double refreshed;
+    double now = now_s();
+    if (now - refreshed >= 1.0) {
+        refreshed = now;
+        radio_db = media_gain = 0;
+        uint64_t cat = r64(RADIO_MIX_CAT), levels = r64(MIX_CAT_LEVELS);
+        uint32_t n = r32(MIX_CAT_COUNT);
+        int16_t ids[2];   // parent (radio), in-world radio category
+        if (!cat || !levels || r32(cat + 0xd4) != 0x9b60b77eu || rd(cat + 0x108, ids, sizeof ids) ||
+            ids[0] < 0 || ids[1] < 0 || (uint32_t)ids[0] >= n || (uint32_t)ids[1] >= n) return -1;
+        radio_db = levels + ids[1] * 0x70ull;
+        media_gain = media_mix_gain(ids[0]);
+    }
+    float db, media = 1.0f;
+    if (!radio_db || rd(radio_db, &db, sizeof db) || !(db >= -200.0f && db <= 40.0f)) return -1;
+    if (media_gain) {
+        if (rd(media_gain, &media, sizeof media) || !(media > 0.00001f && media <= 1.0f)) return -1;
+    } else if (r32(LVL_MEDIA) != 10 || r32(LVL_OVERALL) != 10) return -1;
+    // The in-world category and its parents total -17 dB before any mix patches. The speaker's
+    // existing trim and volume settings cover the nominal level and the sliders.
+    *gain = fminf(1.0f, powf(10.0f, (db + 17.0f) / 20.0f) / media);
+    return 0;
+}
+
 static uint64_t settings_obj(void) {
     uint64_t p = r64(SET_OBJ), u = p ? r64(p + 8) : 0, vt = u ? r64(u) : 0;
     return vt && r64(vt + 0x50) == SET_VT50 ? u : 0;

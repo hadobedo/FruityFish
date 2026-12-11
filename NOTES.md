@@ -107,6 +107,25 @@ The rest:
   - decoder commit 0xB8AB13..0xB8AB40: +0x134 header present, +0x138 header, header +4 = (w + n) % [d+0x10C] +
     header +0xC, header +8 += n; ring base +0x100 at 0xB8AC35. Ring size 30,720 and commit cadence: our docs'
     live probes.
+- **Radio mix gain** (`game_radio_duck`, PS5 code and local 1.0.2.1 `audio.rpf` metadata):
+  - `audio.rpf` category metadata at archive offset `0x35000` puts `0x9B60B77E` under `radio` (`0x6E24E5B7`).
+    That branch's default volume is +2 dB, with −9 dB for radio, 0 dB for music, −3 dB for the music slider and
+    −7 dB for the root. Mixer metadata at `0x60000` includes gain overrides on both radio categories. For example,
+    `0xA3EB1E5D` lowers `radio` by 6 dB with 250 ms in and 1700 ms out. Named gameplay triggers are unverified.
+  - `0x3CC3EAB..0x3CC3ED9` resolves `0x9B60B77E` and stores its category pointer at `[0xB1A5E90]`.
+    Category +0xD4 is the hash (`0x16D94FB`), +0x108 the s16 parent index (`0x59007B`), and +0x10A the s16
+    category index (`0x16D95C5`). The category array capacity is `[0xEB99768]` (`0x3BC9B9E`). `0x5900AF..0x5900C8`
+    combines the parent and local dB and stores the result at `[0xE1548D0] + index * 0x70`. Radio readers add that
+    dB to the sound's level at `0x13135B4..0x13135C7` and `0x2C16131..0x2C16144`, downstream of the decoder PCM.
+  - The settings mix scene at `[0xB2767B8]` has 16 pairs starting at +0xD8 (`0x1EC445F..0x1EC44D0`, first pointer
+    is the patch). Its Media variable `0xC63CEFF9` is written at `0x1ECEE3B` and matches patch asset +0x19
+    (`0x113B40E..0x113B42D`, asset pointer at patch +0x20, `0x4DFE8FB`). The metadata patch `0xC38A5C4D` applies
+    this variable to `radio`. Patch +0x14 is the override count, +0x18 the entries (stride 0x68, pointer first,
+    `0x113821C..0x113825B`). The modifier stores the category index at +0x92 (`0x331BCC1`) and the mixer slot at
+    +0x8C. The modifier pool capacity is pool +0x20 (`0x331BB54`). The first float at `[[0xE1B0408]+8] + slot * 0x24`
+    is its linear gain (`0x113825B`). The mixer
+    multiplies mode-0 modifiers before converting their product to dB (`0x31DDEAE..0x31DDED3`, `0x31DE04D..0x31DE0F0`).
+    Dividing out Media's modifier leaves the attenuation for the speaker service to apply on top of its volume settings.
 - **Station +0x20..+0x38 = track objects** (data only): hdump1, station 0x10300a02d0 (= radio +0xF68): its track
   +0x20 = 0x11514c7090 owns two radio +0xA20 pairs. No code site found.
 - **The Vault = 0x914C61B6** (data): our station dump (st1) and the RageForge catalog.
