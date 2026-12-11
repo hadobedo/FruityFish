@@ -3,10 +3,10 @@
 ## 0.2.2
 
 - **Dialogue, gunshots and other game sounds no longer get muffled while the radio plays on foot!** Toggle "Headphones muffle the game" in Settings if you want that effect back.
-- Fixed DJ talk and song starts meant for the controller sometimes playing on the TV, and the controller's sound crackling or drifting out of sync after a long time on the radio.
+- Fixed DJ talk and song starts meant for the DualSense sometimes playing on the TV, and the DualSense's sound crackling or drifting out of sync after a long time on the radio.
 - Opening Settings on a game station no longer switches to the previous station.
 - After the radio updates while you play, your music should keep going from the same spot instead of coming back paused.
-- Your music on foot and on the controller should now dip when the game turns its radio down for a moment, like the game's own stations do.
+- Your music on foot and on the DualSense should now dip when the game turns its radio down for a moment, like the game's own stations do.
 
 ## 0.2.1
 

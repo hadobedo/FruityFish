@@ -10,14 +10,14 @@
 It's its own station on the radio wheel, with your album art, plus a phone app for
 [FruitBasket](https://github.com/hadobedo/FruitBasket).
 
-- Plays in vehicles and on foot, on the TV, the controller speaker or both
+- Plays in vehicles and on foot, on the TV, the DualSense speaker or both
 - Changes the game's own stations from the phone too
-- Same loudness as the game's stations, with separate TV and controller volume
+- Same loudness as the game's stations, with separate TV and DualSense volume
 
 <p align="center">
   <img src="docs/readme/station.jpg" alt="A game station playing, changed from the phone" width="32%">
   <img src="docs/readme/upnext.jpg" alt="Up Next" width="32%">
-  <img src="docs/readme/settings.jpg" alt="Settings: where the music plays, controller delay and volume" width="32%">
+  <img src="docs/readme/settings.jpg" alt="Settings: where the music plays, DualSense delay and volume" width="32%">
 </p>
 
 ## How to use
