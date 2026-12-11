@@ -179,7 +179,7 @@ app = App(name='FruityMusic', slug='fruityfish', glyph='NOTIFICATION_HEADPHONES'
           about=ABOUT, credits=CREDITS, credits_color=GRAY, no_credits=(NOW,),
           parents=PARENTS, version='0.2',
           changes='FruityMusic: Plex and local files besides Jellyfin; albums and artists; a new look',
-          requires=[('FruityMusic radio', 'github.com/hadobedo/FruityFish')],   # (+ FruitBasket 0.2.0: the build adds it)
+          requires=[('FruityMusic radio', 'github.com/hadobedo/FruityMusic')],   # (+ FruitBasket 0.2.0: the build adds it)
           depends=['fruityfish_radio'],   # the radio payload (repo/fruitymusic.json: ../FruityFish). Slugs kept from 0.1: installs update in place
           description='Your music on the radio: Jellyfin, Plex, files on the console or a USB drive')
 

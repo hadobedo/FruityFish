@@ -43,7 +43,7 @@ Coming from FruityFish? Your settings carry over.
 Needs the [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk), and Python 3 (numpy, Pillow) for the phone app.
 
 ```sh
-git clone --recursive https://github.com/hadobedo/FruityFish
+git clone --recursive https://github.com/hadobedo/FruityMusic
 make              # the radio: fruitymusic.elf
 make -C phone     # the phone app
 ```
