@@ -15,6 +15,7 @@
 #define CFG_JELLYFIN  DATA_DIR "/jellyfin.txt"   // url=, api_key=, user=, playlist=, parent_id=, genre=, limit=
 #define LOG_FILE      DATA_DIR "/radio.log"
 #define NOWPLAYING    DATA_DIR "/nowplaying.txt"
+#define RESUME_FILE   DATA_DIR "/resume.txt"     // play state over a restart in the same game (an update)
 #define CMD_FILE      DATA_DIR "/cmd.txt"        // one command, read and deleted every 0.5 s
 #define FB_STOP       "/data/fruitbasket/apps/fruityfish_radio/stop"   // FruitBasket's uninstall: stop cleanly (as "stop")
 #define ICON_BACKUP   DATA_DIR "/vault_icon.bin" // the game's own wheel icon (64 KB BC7), restored on stop

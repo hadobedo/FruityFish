@@ -3,6 +3,7 @@
 ## 0.2.2
 
 - Dialogue, gunshots and other game sounds no longer get muffled while the radio plays on foot, game stations included. Set `headphone_muffle=1` in `radio.txt` to keep the game's headphones effect.
+- After the radio updates while you play, your music should keep going from the same spot instead of coming back paused.
 - Your music follows the game's radio fades when you listen on foot or through the controller speaker.
 
 ## 0.2.1

@@ -1222,6 +1222,7 @@ static int wait_room(void) {
     }
 }
 
+static int g_start_at;   // the first track opens here (s): carried over a restart
 static int play(int i) {
     const source *src = g_t[i].src;
     static char key[512];             // (a reload during the track frees g_t's strings)
@@ -1233,8 +1234,9 @@ static int play(int i) {
     snprintf(g_song, sizeof g_song, "%s", g_t[i].title);
     if (g_cover) cover_track(src, key, g_t[i].album_key);
     update_label();
-    g_outf = 0; g_lastq = 0;
-    void *p = src->open(key, 0, why, sizeof why);
+    int at0 = g_start_at; g_start_at = 0;
+    g_outf = (long long)at0 * RATE; g_lastq = 0;
+    void *p = src->open(key, at0, why, sizeof why);
     if (!p) {
         g_errors++;
         L("track %d (%s %s): cannot open: %s", i, src->id, key, why);
@@ -1367,6 +1369,25 @@ int main(void) {
     apply_spk();
     if (spk_start(L)) L("speaker: thread could not start");
 
+    {   // a copy stopped moments ago in this same game (an update): its track, from where it was, playing if it played
+        FILE *f = fopen(RESUME_FILE, "r");
+        if (f) {
+            int pid = 0, playing = 0; long long when = 0, at = 0; char key[512] = "";
+            int ok = fscanf(f, "%d %lld %d %lld\n", &pid, &when, &playing, &at) == 4 && fgets(key, sizeof key, f);
+            fclose(f); unlink(RESUME_FILE);
+            key[strcspn(key, "\n")] = 0;
+            long long age = (long long)time(NULL) - when;
+            if (ok && pid == (int)game_pid() && age >= 0 && age < 120) {
+                for (int k = 0; k < g_nt; k++) if (!strcmp(g_t[k].key, key)) {
+                    g_override = k; g_start_at = (int)at;
+                    for (int j = 0; j < g_nt; j++) if (g_ord[j] == k) { g_pos = j; break; }
+                    break;
+                }
+                if (playing) { g_user_pause = 0; g_pause_hand = 0; apply_pause(); }
+                L("resume: %s, track %d at %lld s (stopped %lld s ago)", playing ? "playing" : "paused", g_override, at, age);
+            }
+        }
+    }
     int c = C_NONE;
     for (;;) {
         if (!g_nt && (c = idle())) break;
@@ -1384,6 +1405,11 @@ int main(void) {
     pt_flush();
     spk_stop();
     if (c == C_GONE) { L("game exited: stopping"); spk_upgrade(L); return 0; }   // nothing to restore in a dead process
+    if (g_nt && g_cur >= 0 && g_cur < g_nt) {   // stopped in a running game (an update, a new copy): the next copy goes on
+        FILE *f = fopen(RESUME_FILE, "w");      // from here, playing if this one was
+        long long at = (g_outf - pt_buffered()) / RATE;
+        if (f) { fprintf(f, "%d %lld %d %lld\n%s\n", (int)game_pid(), (long long)time(NULL), !g_user_pause, at < 0 ? 0 : at, g_t[g_cur].key); fclose(f); }
+    }
     pt_pause(1);
     if (g_cover) cover_stop();
     pt_mute_list(0);
