@@ -2,7 +2,8 @@
 
 ## 0.2.2
 
-- Dialogue, gunshots and other game sounds no longer get muffled while the radio plays on foot, game stations included. Turn on "Headphones muffle the game" in Settings if you want that effect back.
+- **Dialogue, gunshots and other game sounds no longer get muffled while the radio plays on foot!** Game stations included. Turn on "Headphones muffle the game" in Settings if you want that effect back.
+- Fixed DJ talk and song starts meant for the controller sometimes playing on the TV, and the controller's sound crackling or drifting out of sync after a long time on the radio.
 - After the radio updates while you play, your music should keep going from the same spot instead of coming back paused.
 - Your music follows the game's radio fades when you listen on foot or through the controller speaker.
 

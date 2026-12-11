@@ -1027,7 +1027,7 @@ int game_station_now(char *station, size_t sn, char *title, size_t tn, char *art
 #define MUTE_ROOM    0xD0u          // the cave's block (phoned's code space). Code pages are execute-only: the cave must never READ from here
 #define MUTE_CAVE    cave_at(1, "fruitymusic.mute", MUTE_ROOM, DEC_READ)
 #define OLD_MUTE_CAVE 0x936B780ull  // (older builds: page padding after the code segment)
-#define MUTE_N       10             // (a list kept in this padding faulted the game, SYSTEM_XO_VIOLATION, 2026-12-10):
+#define MUTE_N       GAME_MUTE_DECODERS // (a list kept in this padding faulted the game, SYSTEM_XO_VIOLATION, 2026-12-10):
                                     // the muted decoders are immediates in the cave's own instructions, rewritten in place
 // cave: push rbx/r12/r13; rbx = this; r12 = out; call Read; count <= 0: out; then per decoder "mov rcx, imm64; cmp rcx,
 // rbx; je Z" (10 x 15 bytes, Z in the middle so every je is rel8); Z zeros 2 x count bytes of out; pop; ret
@@ -1088,7 +1088,7 @@ int game_mute_hook(int on) {        // 0 ok (in / out), -1 not done
     return 0;
 }
 uint64_t game_mute_list_addr(void) { return g_mute_on ? g_mute_cave : 0; }   // (non-zero: the hook is in)
-int game_mute_write(const uint64_t *list) {   // the first MUTE_N of 16; each changed immediate written alone (a torn one
+int game_mute_write(const uint64_t *list) {   // each changed immediate written alone (a torn one
     if (!g_mute_on && list[0]) return -1;     // mutes or misses one Read, nothing worse)
     for (int i = 0; i < MUTE_N; i++) if (list[i] != g_mute_have[i]) {
         if (code_rw(g_mute_cave + g_mc_imm[i], (void *)&list[i], 8, 1)) return -1;
