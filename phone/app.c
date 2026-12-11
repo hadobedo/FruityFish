@@ -383,7 +383,16 @@ static void skip_press(int dir) {
     radio_cmd(dir > 0 ? "next" : "prev", NULL, 0); phone_log("skip %+d", dir);
     g_tnp = 0; g_tlist = t - 2.7;
 }
+// Settings' Cross (Now Playing's nav bar) also fires a transport button of the page under it: phoned logs that button's
+// event, then Settings' PAGE_4, from the one Cross (FF_PREV on a game station: the station before; FF_PLAYPAUSE in 0.1).
+// Seen only on the way to Settings, always that order (in the same pass of phoned's event ring). So Prev / Play-Pause /
+// Next wait HOLD_S here: a page change in that time drops them (no hand presses a button, then another page's, that fast).
+#define HOLD_S 0.25
+static int g_held = -1, g_releasing; static double g_held_t;
+static int transport_ev(int ev) { return ev == EV_FF_PREV || ev == EV_FF_PLAYPAUSE || ev == EV_FF_NEXT; }
+static void held_release(void) { int ev = g_held; g_held = -1; if (ev < 0) return; g_releasing = 1; app_event(ev); g_releasing = 0; }
 void app_tick(double t) {
+    if (g_held >= 0 && t - g_held_t >= HOLD_S) held_release();
     // 0.5 s; 0.2 s for 3 s after a station press (the pill's name, the art and the song follow the tune at once)
     if (t - g_tnp > (t < g_fast_until ? 0.2 : 0.5)) { g_tnp = t; now_playing(t); speaker_poll(); page_texts(); }
     if (t - g_tlist > 3.0) { g_tlist = t; list_refresh(); }   // the queue moves on as tracks end
@@ -398,7 +407,11 @@ void app_event(int ev) {
     int left = PHONE_EV_IS_LEFT(ev);
     if (left) ev &= ~PHONE_EV_LEFT;   // Left on a switch row flips it like Right / Cross (value rows: the other way)
     if (ev >= PHONE_EV_PAGE(0) && ev < PHONE_EV_PAGE(NPAGE)) {          // a page came on screen: its list in text 2
+        if (g_held >= 0) { phone_log("%s dropped: it came with the Cross that changed the page", APP_EVENTS[g_held]); g_held = -1; }
         g_page = ev - PHONE_EV_PAGE(0); phone_log("page %d", g_page); list_refresh(); page_texts(); return;
+    }
+    if (!left && transport_ev(ev) && !g_releasing) {   // (see HOLD_S)
+        held_release(); g_held = ev; g_held_t = phone_now(); return;
     }
     switch (ev) {
     case EV_FF_PLAYPAUSE: case PHONE_EV_CARD_PLAYPAUSE:
