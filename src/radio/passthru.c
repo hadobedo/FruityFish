@@ -22,6 +22,7 @@
 #include "../config.h"
 #include "passthru.h"
 #include "game.h"
+#include "pcm_history.h"
 
 // Game facts (runtime VAs; NOTES.md gives the function and instructions for each):
 //   radio +0xF68 tuned station (data, hdump1), +0x1008 radio active (0x6C8BDE), +0xA20/+0xA28 pairs (0x491D6FF);
@@ -35,7 +36,6 @@
 #define PLAYER_VT  0xA795598ull       // (game fact: stream player vtable, set at 0xAD8495)
 #define PAUSE_VA   0xE0DB644ull       // (game probe: u32, 0 while playing, non-zero while the pause menu is open)
 #define RUN_VA     0xE130E64ull       // (game probe: u32, bit 0x100000 set while the game runs, clear while paused)
-#define RING       30720u
 #define QCAP       (48000 * 2)        // 2 s queue, frames
 
 static pid_t g_pid;
@@ -46,7 +46,8 @@ static atomic_int g_flush, g_paused, g_active, g_state, g_ours, g_divert, g_tee,
 static pthread_mutex_t g_qm = PTHREAD_MUTEX_INITIALIZER;   // pop() and pt_take() (two consumers)
 #define TCAP 16384                    // tee ring, frames (~0.34 s)
 static int16_t g_tq[TCAP * 2];
-static atomic_long g_trd, g_twr;
+static long g_trd, g_twr;
+static pthread_mutex_t g_tm = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_only;
 static long g_fed, g_under, g_commits;   // frames fed / frames of silence on underrun / chunks replaced
 
@@ -104,7 +105,13 @@ static atomic_int g_tvmute;
 void pt_tvmute(int on) { atomic_store(&g_tvmute, on); }
 static _Atomic uint64_t g_mlist;          // the game's TV mute list (the Read hook in): mute by list, the rings untouched
 void pt_mute_list(uint64_t addr) { atomic_store(&g_mlist, addr); }
-void pt_tee(int on) { if (on && !atomic_load(&g_tee)) atomic_store(&g_trd, atomic_load(&g_twr)); atomic_store(&g_tee, on); }
+void pt_tee(int on) {
+    if (on == atomic_load(&g_tee)) return;
+    pthread_mutex_lock(&g_tm);
+    g_trd = g_twr;
+    atomic_store(&g_tee, on);
+    pthread_mutex_unlock(&g_tm);
+}
 
 // Diverted: the speaker service takes our queue (on foot); the game's rings get silence.
 static void lv_add(int k, const int16_t *o, long n2);
@@ -119,15 +126,24 @@ long pt_take(int16_t *out, long frames) {
     pthread_mutex_unlock(&g_qm);
     return n;
 }
-long pt_tee_avail(void) { long r = atomic_load(&g_trd), w = atomic_load(&g_twr); return w - r > TCAP ? TCAP : w - r; }
-void pt_tee_keep(long frames) { long w = atomic_load(&g_twr); atomic_store(&g_trd, w - frames); }   // drop all but the newest
+long pt_tee_avail(void) {
+    pthread_mutex_lock(&g_tm);
+    long n = g_twr - g_trd;
+    pthread_mutex_unlock(&g_tm);
+    return n;
+}
+void pt_tee_keep(long frames) {   // drop all but the newest
+    pthread_mutex_lock(&g_tm);
+    if (g_twr - g_trd > frames) g_trd = g_twr - frames;
+    pthread_mutex_unlock(&g_tm);
+}
 // The tee: a copy of what the game was given (the controller speaker in the car). Oldest dropped when full.
 long pt_tee_take(int16_t *out, long frames) {
-    long r = atomic_load(&g_trd), w = atomic_load(&g_twr);
-    if (w - r > TCAP) r = w - TCAP;
-    long n = frames < w - r ? frames : w - r;
-    for (long i = 0; i < n; i++) { long k = (r + i) % TCAP; out[2 * i] = g_tq[2 * k]; out[2 * i + 1] = g_tq[2 * k + 1]; }
-    atomic_store(&g_trd, r + n);
+    pthread_mutex_lock(&g_tm);
+    long have = g_twr - g_trd, n = frames < have ? frames : have;
+    for (long i = 0; i < n; i++) { long k = (g_trd + i) % TCAP; out[2 * i] = g_tq[2 * k]; out[2 * i + 1] = g_tq[2 * k + 1]; }
+    g_trd += n;
+    pthread_mutex_unlock(&g_tm);
     return n;
 }
 
@@ -151,9 +167,13 @@ void pt_levels(void) {
 }
 static void tee_push(const int16_t *o, long fr) {
     if (!atomic_load(&g_ours)) lv_add(1, o, fr * 2);
-    long w = atomic_load(&g_twr);
-    for (long i = 0; i < fr; i++) { long k = (w + i) % TCAP; g_tq[2 * k] = o[2 * i]; g_tq[2 * k + 1] = o[2 * i + 1]; }
-    atomic_store(&g_twr, w + fr);
+    pthread_mutex_lock(&g_tm);
+    if (atomic_load(&g_tee)) {
+        for (long i = 0; i < fr; i++) { long k = (g_twr + i) % TCAP; g_tq[2 * k] = o[2 * i]; g_tq[2 * k + 1] = o[2 * i + 1]; }
+        g_twr += fr;
+        if (g_twr - g_trd > TCAP) g_trd = g_twr - TCAP;
+    }
+    pthread_mutex_unlock(&g_tm);
 }
 
 // fill out[0..n) bytes from the queue (silence past what's queued)
@@ -174,15 +194,17 @@ static void pop(uint8_t *out, uint32_t n) {
 }
 
 struct tgt { uint64_t key[3], d, pl, hdr, ring; uint32_t lw, lr, size; int16_t sidx; uint8_t ch;   // lr: play position seen
-             uint64_t wt, rt, sh0, sh1;   // bytes committed / played in all; the shadow holds what was committed in [sh0, sh1)
-             uint8_t cand, fresh, mem;    // cand: muted with the TV; fresh: just resolved; mem: in the controller's mix
+             uint64_t wt, rt;             // bytes committed / played since the decoder was found
+             uint8_t fresh, mem, muted;   // fresh: just resolved; mem: in the controller's mix; muted: queue silenced
              uint64_t stn;                // its station: the owner is a track object, +0x78 its station (set at once)
              uint32_t nr, rmin, rmax, nw, wmin, wmax; uint64_t rt0, rt1;
-             uint32_t hid_n, hid_late, hid_bad, lead_min; uint64_t t_res;
-             uint64_t mir0; uint8_t mir; };   // mirror: from byte mir0 on, every commit is copied into g_shadow as it is written   // TV mute: chunks zeroed, the play position already in them, skipped; least lead (B)   // diagnostics: play / commit steps since the last dump
+             uint32_t hid_n, hid_late, hid_bad, lead_min; uint64_t t_res, t_check;
+             long fifo_frames; };
 #define NB 16            // streams followed by request: the radio's 8 slots, then up to 8 more of the tuned station's tracks
 #define NT 24            // then up to 8 more players on those requests (a DJ over the music: a mono player of its own)
 static struct tgt T[NT];
+static struct pcm_history g_history[NT];
+static uint8_t g_zero[RING];
 static uint8_t g_pool[4096 * 0x300];
 
 static uint64_t g_pool_t; static uint32_t g_pool_n, g_pool_at;   // the pool (1 MB, ~60 ms to read at once: a stall splices the
@@ -192,8 +214,7 @@ static void pool_read(uint64_t base, uint32_t cnt, uint32_t stride) {   // contr
     g_pool_t = t; g_pool_n++;
     uint32_t step = (cnt + 7) / 8; if (g_pool_at >= cnt) g_pool_at = 0;
     uint32_t n = cnt - g_pool_at < step ? cnt - g_pool_at : step;
-    rd(base + (uint64_t)g_pool_at * stride, g_pool + (size_t)g_pool_at * stride, (size_t)n * stride);
-    g_pool_at += n;
+    if (!rd(base + (uint64_t)g_pool_at * stride, g_pool + (size_t)g_pool_at * stride, (size_t)n * stride)) g_pool_at += n;
 }
 static uint64_t g_pairs[16];   // robj+0xA20: own / rec x 8
 static uint64_t g_recs[NB];   // the requests followed (resolved or not)
@@ -202,6 +223,32 @@ static uint64_t pend_key[NT], pend_t[NT]; static int pend_why[NT];   // diagnost
 // radio's pairs: owner = the track, record = its request); the music is in the slots, the others (a DJ) are not
 static uint64_t g_xown[8], g_xrec[8];
 static uint64_t g_tuned;                  // the station the car stereo plays (0: none)
+static int valid(struct tgt *g) {
+    int16_t ps = -1; rd(g->pl + 0x68, &ps, 2);
+    return ps == g->sidx && rq(g->pl + 0x60) == g->d && rq(g->d + 0x138) == g->hdr && rdw(g->d + 0x10c) == g->size;
+}
+static int ring_read(const struct tgt *g, uint32_t at, uint8_t *data, uint32_t n) {
+    uint32_t a = n < g->size - at ? n : g->size - at;
+    return rd(g->ring + at, data, a) || (n > a && rd(g->ring, data + a, n - a));
+}
+static int ring_write(const struct tgt *g, uint32_t at, const uint8_t *data, uint32_t n) {
+    uint32_t a = n < g->size - at ? n : g->size - at;
+    return kernel_proc_copyin(g_pid, data, (intptr_t)(g->ring + at), a) ||
+           (n > a && kernel_proc_copyin(g_pid, data + a, (intptr_t)g->ring, n - a));
+}
+static int stream_start(int i) {
+    struct tgt *g = &T[i];
+    uint32_t pos[2];
+    if (!valid(g) || rd(g->hdr, pos, sizeof pos) || pos[0] >= g->size || pos[1] >= g->size) {
+        g->ring = 0;
+        return -1;
+    }
+    g->lr = pos[0]; g->lw = pos[1];
+    g->wt = (g->lw + g->size - g->lr) % g->size;
+    g->fresh = 1; g->t_res = g->t_check = now_ns();
+    g_history[i].first = g_history[i].end = 0;
+    return 0;
+}
 static void extra_tracks(uint64_t robj) {
     uint64_t st = g_tuned, ta = st ? rq(st + 0x18) : 0, in[16];
     uint32_t nt = st ? rdw(st + 0x14) : 0, k = 0;
@@ -216,10 +263,15 @@ static void extra_tracks(uint64_t robj) {
 }
 static void resolve(uint64_t robj, int i, int *scanned) {
     struct tgt *g = &T[i];
-    if (i == 0) rd(robj + 0xA20, g_pairs, sizeof g_pairs);   // the 8 pairs in one read (each read of the game ~0.1 ms)
+    if (i == 0 && rd(robj + 0xA20, g_pairs, sizeof g_pairs)) return;
     uint64_t own = i < 8 ? g_pairs[2 * i] : g_xown[i - 8], rec = i < 8 ? g_pairs[2 * i + 1] : g_xrec[i - 8];
     g_recs[i] = own ? rec : 0;
-    if (g->ring && own == g->key[0] && rec == g->key[1]) return;   // (unchanged: its slot is not read again)
+    if (g->ring && own == g->key[0] && rec == g->key[1]) {
+        uint64_t t = now_ns();
+        if (t - g->t_check < 100000000ull) return;
+        g->t_check = t;
+        if (rq(rec + 0x48) == g->key[2] && valid(g)) return;
+    }
     uint64_t slot = own && rec ? rq(rec + 0x48) : 0;
     memset(g, 0, sizeof *g);
     if (!slot) return;
@@ -250,17 +302,16 @@ static void resolve(uint64_t robj, int i, int *scanned) {
         if (vt != PLAYER_VT || s16 != sidx || (ch != 1 && ch != 2)) continue;
         uint64_t pl = base + (uint64_t)k * stride, d = rq(pl + 0x60);
         uint32_t size = d ? rdw(d + 0x10c) : 0;
-        if (!d) FAIL(2);
-        if (!rdw(d + 0x134)) FAIL(3);
-        if (!size || size > RING || size % (2u * ch)) FAIL(4);   // (music: stereo 30720; a DJ alone: mono, 15360 or 30720)
+        if (!d) { pend_why[i] = 2; continue; }
+        if (!rdw(d + 0x134)) { pend_why[i] = 3; continue; }
+        if (!size || size > RING || size % (2u * ch)) { pend_why[i] = 4; continue; }
         uint64_t h = rq(d + 0x138), r = rq(d + 0x100);
-        if (r < d || r > d + 0x400) FAIL(5);
-        if (rdw(h + 0xc) != 0) FAIL(6);
+        if (r < d || r > d + 0x400) { pend_why[i] = 5; continue; }
+        if (!h || rdw(h + 0xc) != 0) { pend_why[i] = 6; continue; }
         g->key[0] = own; g->key[1] = rec; g->key[2] = slot;
         g->d = d; g->pl = pl; g->hdr = h; g->ring = r; g->size = size; g->sidx = (int16_t)sidx; g->ch = (uint8_t)ch;
-        g->lw = rdw(h + 4); g->lr = rdw(h);
-        g->rt = 0; g->wt = (g->lw + size - g->lr) % size; g->sh0 = g->sh1 = 0;   // one count: bytes from the play position now
-        g->fresh = 1; g->stn = rq(own + 0x78); g->t_res = now_ns();
+        g->stn = rq(own + 0x78);
+        if (stream_start(i)) continue;
         if (g_log) g_log("passthru: %s %d resolved %.0f ms after it appeared (last wait: %d), %s, play %u write %u ahead %u",
                          i < 8 ? "slot" : "station track", i, (now_ns() - pend_t[i]) / 1e6, pend_why[i], ch == 2 ? "stereo" : "mono", g->lr, g->lw, rdw(h + 8));
         return;
@@ -275,24 +326,6 @@ static int owned_by(uint64_t st, uint64_t own) {
     return 0;
 }
 
-// TV muted (the controller alone in the car): every stereo stream of the station the car plays (a new clip starts on a
-// new stream while the last one fades out, so all of them, not just the tee's) gets zeros: each chunk it commits goes to
-// its shadow ring (same offsets) first, 73..147 ms before it plays; the tee reads the shadow for those bytes.
-static uint8_t g_shadow[NT][RING], g_zero[RING];
-static void hide(int i, const uint8_t *data, uint32_t at, uint32_t n) {   // data: what it is (NULL: read it from the ring)
-    struct tgt *g = &T[i];
-    uint32_t a = n < g->size - at ? n : g->size - at;
-    if (data) { memcpy(g_shadow[i] + at, data, a); if (n > a) memcpy(g_shadow[i], data + a, n - a); }
-    else { rd(g->ring + at, g_shadow[i] + at, a); if (n > a) rd(g->ring, g_shadow[i], n - a); }
-    if (data) return;                     // (the caller writes zeros in place of data)
-    kernel_proc_copyin(g_pid, g_zero, (intptr_t)(g->ring + at), a);
-    if (n > a) kernel_proc_copyin(g_pid, g_zero, (intptr_t)g->ring, n - a);
-}
-static int valid(struct tgt *g) {
-    int16_t ps = -1; rd(g->pl + 0x68, &ps, 2);
-    return rq(g->pl + 0x60) == g->d && rq(g->d + 0x138) == g->hdr && rdw(g->d + 0x10c) == g->size && ps == g->sidx;
-}
-
 // The DJ: a station's speech line (a type-2 track) plays on one of the game's RADIO_SPEECH_<n> slots, not through the
 // radio's slot pairs. The table (game fact, built at 0x48C98F8; allocator 0x4CDC650): base [0xB1D4C00], u16 count
 // [0xB1D4C08], 0x28 an entry: +8 u32 lease handle (0x1FFFF: free), +0x10 the slot, +0x20 the requester (the track's
@@ -304,40 +337,66 @@ static int valid(struct tgt *g) {
 #define SPEECH_TRK_VT 0xA731468ull
 struct speech { int16_t idx; uint32_t h; uint64_t stn; };
 static uint8_t g_sp_tab[16 * 0x28]; static uint16_t g_sp_n; static uint64_t g_sp_base;
-static int speech_read(struct speech *sp, int max) {   // the leased entries (a station's line playing): one read of the table,
-    static uint32_t ch[16]; static struct speech cv[16]; static uint8_t ok[16];   // more only when a handle changes
-    if (!g_sp_base) { g_sp_base = rq(SPEECH_TAB); rd(SPEECH_TAB + 8, &g_sp_n, 2); if (g_sp_n > 16) g_sp_n = 0; }
-    if (!g_sp_base || !g_sp_n || rd(g_sp_base, g_sp_tab, 0x28u * g_sp_n)) return 0;
+static int speech_read(struct speech *sp, int max) {
+    static struct speech cv[16];
+    static uint64_t slots[16], requesters[16];
+    if (!g_sp_base) {
+        uint64_t base = rq(SPEECH_TAB);
+        uint16_t n;
+        if (!base || rd(SPEECH_TAB + 8, &n, sizeof n) || !n || n > 16) return -1;
+        g_sp_base = base; g_sp_n = n;
+    }
+    if (rd(g_sp_base, g_sp_tab, 0x28u * g_sp_n)) return -1;
     int k = 0;
     for (int i = 0; i < g_sp_n && k < max; i++) {
         uint8_t *e = g_sp_tab + 0x28 * i; uint32_t h; uint64_t slot, req;
         memcpy(&h, e + 8, 4); memcpy(&slot, e + 0x10, 8); memcpy(&req, e + 0x20, 8);
-        if (h == 0x1FFFF || !slot || !req) { ch[i] = h; ok[i] = 0; continue; }
-        if (ch[i] != h) {
-            ch[i] = h; ok[i] = 0; uint16_t idx = 0;
-            if (rq(req) == SPEECH_REQ_VT && rq(req + 0x10) == SPEECH_TRK_VT && rdw(req + 0xE8) == h) {
-                rd(slot + 0xB4, &idx, 2); cv[i].idx = (int16_t)idx; cv[i].h = h; cv[i].stn = rq(req + 0x88); ok[i] = 1;
-            }
+        if (h == 0x1FFFF || !slot) { cv[i].h = 0x1FFFF; continue; }
+        if (slots[i] != slot) {
+            if (rd(slot + 0xB4, &cv[i].idx, sizeof cv[i].idx)) continue;
+            slots[i] = slot;
+            cv[i].stn = 0;
         }
-        if (ok[i]) sp[k++] = cv[i];
+        if (cv[i].h != h || req != requesters[i]) cv[i].stn = 0;
+        cv[i].h = h; requesters[i] = req;
+        // The slot is already known to belong to radio speech. Mute it while the requester is
+        // still being published, and check again before adding it to the tuned station's copy.
+        if (!cv[i].stn && req && rq(req) == SPEECH_REQ_VT && rq(req + 0x10) == SPEECH_TRK_VT && rdw(req + 0xE8) == h)
+            cv[i].stn = rq(req + 0x88);
+        sp[k++] = cv[i];
     }
     return k;
 }
-static void speech_scan(int *scanned, int force) {
-    static uint32_t last_h[8]; static int last_n = -1;
-    struct speech sp[8]; int n = speech_read(sp, 8), changed = n != last_n;
-    { static uint32_t raw_last; uint32_t sig = 0, h;   // any entry's lease (also ones the checks refuse): from speech_read's copy
-      for (int i = 0; i < g_sp_n; i++) { memcpy(&h, g_sp_tab + 0x28 * i + 8, 4); sig = sig * 31 + h; }
-      if (sig != raw_last) { raw_last = sig; changed = 1; } }
-    for (int i = 0; i < n; i++) if (last_h[i] != sp[i].h) changed = 1;
-    int have = 0; for (int v = NB; v < NT; v++) if (T[v].ring) have++;
+static void speech_scan(int *scanned) {
+    static struct speech last[8]; static int last_n;
+    struct speech sp[8]; int n = speech_read(sp, 8);
+    if (n < 0) return;
+    int changed = n != last_n;
+    for (int i = 0; i < n; i++) if (last[i].h != sp[i].h || last[i].idx != sp[i].idx) changed = 1;
+    memcpy(last, sp, n * sizeof *sp); last_n = n;
+    unsigned found = 0;
+    for (int v = NB; v < NT; v++) {
+        struct tgt *g = &T[v]; if (!g->ring) continue;
+        int i = 0;
+        while (i < n && (sp[i].idx != g->sidx || sp[i].h != (uint32_t)g->key[1])) i++;
+        if (i == n) { if (g_log) g_log("passthru: DJ stream %d done", v); g->ring = 0; continue; }
+        found |= 1u << i;
+        g->stn = sp[i].stn;
+        g->mem = g_tuned && g->stn == g_tuned;
+    }
     static uint64_t t_last, t_chg; uint64_t t = now_ns();
     if (changed) t_chg = t;
-    // the pool (1 MB): when a line starts / ends; a player still missing: every 50 ms for 1 s after, then not (the game
-    // keeps other stations' lines leased without a player of ours to find: reading it all the time crackles the audio)
-    if (!changed && !force && (have >= n || t - t_last < 50000000ull || t - t_chg > 1000000000ull)) return;
+    // Sweep one slice per fast pass while a new lease is waiting for its player. After that,
+    // keep looking at a lower rate while a relevant lease lives (it can be reused without changing handles).
+    unsigned missing = ((1u << n) - 1) & ~found;
+    if (!missing) return;
+    if (t - t_chg >= 250000000ull) {
+        if (t - t_last < 25000000ull) return;
+        for (int i = 0; i < n; i++)
+            if (sp[i].stn && sp[i].stn != g_tuned && !atomic_load(&g_tvmute)) missing &= ~(1u << i);
+        if (!missing) return;
+    }
     t_last = t;
-    last_n = n; for (int i = 0; i < n; i++) last_h[i] = sp[i].h;
     if (changed && g_log) {   // every lease change, raw (whether a DJ line passes the checks)
         uint64_t b = rq(SPEECH_TAB); uint16_t ne = 0; rd(SPEECH_TAB + 8, &ne, 2);
         for (int i = 0; b && i < ne && i < 8; i++) {
@@ -352,30 +411,24 @@ static void speech_scan(int *scanned, int force) {
     uint32_t cnt = rdw(POOL_VA + 8), stride = rdw(POOL_VA + 0xC);
     if (!base || cnt > 4096 || stride < 0x80 || stride > 0x300) return;
     if (!*scanned) { pool_read(base, cnt, stride); *scanned = 1; }
-    for (int v = NB; v < NT; v++) {   // gone: the line ended (the lease freed) or the player moved on
-        struct tgt *g = &T[v]; if (!g->ring) continue;
-        uint64_t k = (g->pl - base) / stride; uint8_t *p = g_pool + k * stride; uint64_t vt, d; int16_t s16; int ok = 0;
-        memcpy(&vt, p, 8); memcpy(&d, p + 0x60, 8); memcpy(&s16, p + 0x68, 2);
-        for (int i = 0; i < n; i++) if (sp[i].idx == s16 && sp[i].h == (uint32_t)g->key[1]) { ok = 1; g->stn = sp[i].stn; }
-        if (!ok || k >= cnt || vt != PLAYER_VT || d != g->d) { if (g_log) g_log("passthru: DJ stream %d done", v); memset(g, 0, sizeof *g); }
-    }
-    for (uint32_t k = 0; k < cnt && n; k++) {
+    for (uint32_t k = 0; k < cnt && missing; k++) {
         uint8_t *p = g_pool + (size_t)k * stride;
         uint64_t vt, d; uint16_t ch; int16_t s16;
         memcpy(&vt, p, 8); memcpy(&d, p + 0x60, 8); memcpy(&s16, p + 0x68, 2); memcpy(&ch, p + 0x78, 2);
         if (vt != PLAYER_VT || !d || (ch != 1 && ch != 2)) continue;
-        int e = -1; for (int i = 0; i < n && e < 0; i++) if (sp[i].idx == s16) e = i;
+        int e = -1; for (int i = 0; i < n && e < 0; i++) if ((missing & (1u << i)) && sp[i].idx == s16) e = i;
         if (e < 0) continue;
         uint64_t pl = base + (uint64_t)k * stride; int dup = 0, fr = -1;
         for (int i = 0; i < NT; i++) { if (T[i].ring && T[i].pl == pl) dup = 1; if (i >= NB && !T[i].ring && fr < 0) fr = i; }
         if (dup || fr < 0) continue;
         uint32_t size = rdw(d + 0x10c); uint64_t h = rq(d + 0x138), r = rq(d + 0x100);
-        if (!rdw(d + 0x134) || !size || size > RING || size % (2u * ch) || r < d || r > d + 0x400 || rdw(h + 0xc) != 0) continue;
+        if (!rdw(d + 0x134) || !size || size > RING || size % (2u * ch) || r < d || r > d + 0x400 || !h || rdw(h + 0xc) != 0) continue;
         struct tgt *g = &T[fr]; memset(g, 0, sizeof *g);
         g->key[0] = 0; g->key[1] = sp[e].h; g->key[2] = pl;
         g->d = d; g->pl = pl; g->hdr = h; g->ring = r; g->size = size; g->sidx = s16; g->ch = (uint8_t)ch;
-        g->lw = rdw(h + 4); g->lr = rdw(h);
-        g->wt = (g->lw + size - g->lr) % size; g->fresh = 1; g->stn = sp[e].stn; g->t_res = now_ns();
+        g->stn = sp[e].stn;
+        if (stream_start(fr)) continue;
+        missing &= ~(1u << e);
         if (g_log) g_log("passthru: DJ stream %d: slot %d, %s, ring %u B, station %lx%s", fr, s16, ch == 2 ? "stereo" : "mono", size,
                          (unsigned long)sp[e].stn, sp[e].stn == g_tuned ? " (tuned)" : "");
     }
@@ -388,38 +441,19 @@ static void speech_log(void) {   // once: the table (verifies the addresses)
         if (g_log) g_log("passthru:   speech %d: slot %lx (vtable %lx) index %u, handle %x", i, (unsigned long)slot, (unsigned long)rq(slot), idx, rdw(e + 8));
     }
 }
-static void fresh_streams(void) {         // just resolved: the car's station? muted: what it has queued so far too
-    for (int i = 0; i < NT; i++) {
-        struct tgt *g = &T[i];
-        if (!g->ring || !g->fresh) continue;
-        g->fresh = 0;
-        // every stream of the radio's slots (a new clip's stream is linked to its station only some 100..250 ms after
-        // it appears, so the owner cannot tell it in time; a DJ over music is two streams at once)
-        g->cand = g->size <= RING;
-        g->mem = g_tuned && g->stn == g_tuned;   // the mix: the tuned station's streams only (the game keeps ~5 stations
-                                                 // streaming at once, silent but the tuned one)
-        uint32_t q = (g->lw + g->size - g->lr) % g->size;   // committed, not played yet: [rt, wt)
-        if (g->cand && atomic_load(&g_tvmute) && !atomic_load(&g_mlist) && g->sh1 != ~0ull && q && valid(g)) {
-            hide(i, NULL, g->lr, q);
-            g->sh0 = g->rt; g->sh1 = ~0ull;
-            if (g_log) g_log("passthru: stream %d muted from now (%u ms queued)", i, q / 192);
-        }
-    }
-}
-
 // The controller's mix: every stream the car stereo plays (music, a DJ over it, the next clip fading in), each played
 // chunk into a FIFO of its own; the master (the tee's stream, else the one that played last) sets the pace: each frame it
 // plays goes out with what the others played meanwhile mixed in (their steps come in the same mixer ticks, 5.3 ms).
 #define FCAP 8192
 static int16_t g_fifo[NT][FCAP * 2];
-static long g_fn[NT];
 static int g_master = -1;
 static void fifo_put(int i, const int16_t *s, long fr, int ch) {
+    long *frames = &T[i].fifo_frames;
     if (fr > FCAP) { s += (fr - FCAP) * ch; fr = FCAP; }
-    if (g_fn[i] + fr > FCAP) { long d = g_fn[i] + fr - FCAP; memmove(g_fifo[i], g_fifo[i] + 2 * d, (size_t)(g_fn[i] - d) * 4); g_fn[i] -= d; }
-    int16_t *o = g_fifo[i] + 2 * g_fn[i];
+    if (*frames + fr > FCAP) { long d = *frames + fr - FCAP; memmove(g_fifo[i], g_fifo[i] + 2 * d, (size_t)(*frames - d) * 4); *frames -= d; }
+    int16_t *o = g_fifo[i] + 2 * *frames;
     for (long k = 0; k < fr; k++) { o[2 * k] = s[ch * k]; o[2 * k + 1] = s[ch * k + ch - 1]; }
-    g_fn[i] += fr;
+    *frames += fr;
 }
 // diagnostics ("pcap"): 10 s of the tee before the mix (the master stream alone) and after it, two WAVs
 #define PC_FR (48000 * 10)
@@ -435,30 +469,30 @@ static void pc_wav(const char *fn, const int16_t *b) {
 }
 static void mix_out(int ti) {
     int m = ti >= 0 && T[ti].ring ? ti : g_master >= 0 && T[g_master].ring && (T[g_master].mem || g_master == ti) ? g_master : -1;
-    if (m < 0) for (int i = 0; i < NT && m < 0; i++) if (T[i].ring && T[i].mem && g_fn[i]) m = i;
+    if (m < 0) for (int i = 0; i < NT && m < 0; i++) if (T[i].ring && T[i].mem && T[i].fifo_frames) m = i;
     g_master = m;
-    for (int i = 0; i < NT; i++) if (!T[i].ring || (i != m && !T[i].mem)) g_fn[i] = 0;
-    if (m < 0 || !g_fn[m]) return;
-    long k = g_fn[m];
+    for (int i = 0; i < NT; i++) if (!T[i].ring || (i != m && !T[i].mem)) T[i].fifo_frames = 0;
+    if (m < 0 || !T[m].fifo_frames) return;
+    long k = T[m].fifo_frames;
     static int16_t out[FCAP * 2];
     for (long f = 0; f < 2 * k; f++) out[f] = g_fifo[m][f];
     static int last_m = -1;
     if (atomic_exchange(&g_pc_req, 0)) { g_pcn = 0; g_pc_sw = g_pc_mem = g_pc_trim = 0; if (g_log) g_log("passthru: pcap (10 s)"); }
     if (g_pcn >= 0) {
         if (m != last_m) g_pc_sw++;
-        for (int i = 0; i < NT; i++) if (i != m && T[i].ring && T[i].mem && g_fn[i]) { g_pc_mem++; break; }
+        for (int i = 0; i < NT; i++) if (i != m && T[i].ring && T[i].mem && T[i].fifo_frames) { g_pc_mem++; break; }
         long c = k < PC_FR - g_pcn ? k : PC_FR - g_pcn; memcpy(g_pc[0] + 2 * g_pcn, out, (size_t)c * 4);
     }
     last_m = m;
     for (int i = 0; i < NT; i++) {
-        if (i == m || !g_fn[i]) continue;
-        long t = g_fn[i] < k ? g_fn[i] : k;
+        if (i == m || !T[i].fifo_frames) continue;
+        long t = T[i].fifo_frames < k ? T[i].fifo_frames : k;
         for (long f = 0; f < 2 * t; f++) { int v = out[f] + g_fifo[i][f]; out[f] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v); }
-        long left = g_fn[i] - t;
+        long left = T[i].fifo_frames - t;
         if (left > 512) { t += left - 512; left = 512; if (g_pcn >= 0) g_pc_trim++; }   // ahead of the master (a tick early): keep at most 512
-        memmove(g_fifo[i], g_fifo[i] + 2 * t, (size_t)left * 4); g_fn[i] = left;
+        memmove(g_fifo[i], g_fifo[i] + 2 * t, (size_t)left * 4); T[i].fifo_frames = left;
     }
-    g_fn[m] = 0;
+    T[m].fifo_frames = 0;
     if (g_pcn >= 0) {
         long c = k < PC_FR - g_pcn ? k : PC_FR - g_pcn; memcpy(g_pc[1] + 2 * g_pcn, out, (size_t)c * 4); g_pcn += c;
         if (g_pcn >= PC_FR) {
@@ -571,7 +605,7 @@ static void *thread(void *arg) {
     uint64_t last_fast = 0, robj_c = 0;
     uint64_t last_res = 0, station = atomic_load(&g_only), last_hb = now_ns();   // ours from the start (on foot before any car)
     int primary = -1, gp = -1;   // gp: the stereo stream of a game station the car plays (read, never written)
-    static uint64_t lp_prev, lp_max; static uint32_t lp_slow;   // loop stalls (> 12 ms between passes)
+    static uint64_t lp_prev, lp_max, missing_pcm; static uint32_t lp_slow;   // loop stalls (> 12 ms between passes)
     for (;;) {
         uint64_t t = now_ns();
         if (lp_prev) { uint64_t gap = t - lp_prev; if (gap > lp_max) lp_max = gap; if (gap > 12000000ull) lp_slow++; }
@@ -595,14 +629,12 @@ static void *thread(void *arg) {
                 uint64_t only = atomic_load(&g_only);
                 if (only && on && cur && cur != only) station = 0;   // tuned to another station (cur 0 = leaving the car: keep it)
                 if (on && cur && cur != station && (!only || cur == only)) { station = cur; if (g_log) g_log("passthru: station 0x%lx", (unsigned long)cur); }
+                g_tuned = on ? cur : 0;
                 extra_tracks(robj);
                 for (int i = 0; i < NB; i++) resolve(robj, i, &scanned);
                 { static int once; if (!once) { once = 1; speech_log(); } }
-                speech_scan(&scanned, 0);
+                speech_scan(&scanned);
                 uint64_t gst = on && cur && only && cur != only ? cur : 0;   // tuned to one of the game's stations
-                uint64_t tn = on && cur ? cur : 0;
-                if (tn != g_tuned) { g_tuned = tn; for (int i = 0; i < NT; i++) if (T[i].ring) T[i].fresh = 1; }   // (cand again)
-                fresh_streams();
                 if (g_tuned && atomic_load(&g_tvmute) && now_ns() < g_orph_until) orphans();   // on request only: it reads the whole pool
                 for (int i = 0; i < NT; i++) if (T[i].ring) { if (i < NB) T[i].stn = rq(T[i].key[0] + 0x78); T[i].mem = g_tuned && T[i].stn == g_tuned; }
                 robj_c = robj;
@@ -685,6 +717,7 @@ static void *thread(void *arg) {
                 T[i].hid_n = T[i].hid_late = T[i].hid_bad = T[i].lead_min = 0;
             }
             g_log("passthru: loop: longest gap %.1f ms, %u over 12 ms, pool reads %u", lp_max / 1e6, lp_slow, g_pool_n); lp_max = 0; lp_slow = 0; g_pool_n = 0;
+            if (missing_pcm) { g_log("passthru: controller copy missing %.1f ms of PCM", missing_pcm / 48.0); missing_pcm = 0; }
             g_log("passthru: stream %d, %ld chunks, fed %.1f s, silence %.1f s, queued %.2f s%s", primary, g_commits,
                   g_fed / 48000.0, g_under / 48000.0, pt_buffered() / 48000.0, atomic_load(&g_paused) ? ", paused" : "");
         }
@@ -693,104 +726,138 @@ static void *thread(void *arg) {
             last_fast = t;
             int scanned = 0;
             for (int i = 0; i < NB; i++) resolve(robj_c, i, &scanned);   // (the station's extra tracks: in the 10 Hz pass)
-            speech_scan(&scanned, 0);   // (the table only; the pool when a line starts)
-            fresh_streams();
+            speech_scan(&scanned);
         }
         uint64_t ml = atomic_load(&g_mlist);
-        {   // the hook's list: every stream of the radio (a new one from the moment it is resolved, before its first read)
-            static uint64_t last[16]; static uint64_t last_ml;
-            uint64_t want[16] = {0}; int k = 0;
-            // 16 at most: the voices, then the tuned station's streams and those not linked yet, then the rest
-            for (int pass = 0; ml && atomic_load(&g_tvmute) && pass < 3; pass++)
-                for (int i = 0; i < NT && k < 16; i++) {
-                    if (!T[i].ring || !T[i].cand) continue;
-                    int cls = i >= NB ? 0 : (!T[i].stn || T[i].stn == g_tuned) ? 1 : 2;
-                    if (cls == pass) want[k++] = T[i].d;
+        int mute = atomic_load(&g_tvmute), hooked = 0;
+        uint64_t want[GAME_MUTE_DECODERS] = {0};
+        if (ml) {
+            static uint64_t last[GAME_MUTE_DECODERS], last_ml;
+            int k = 0;
+            // Mute the tuned and new (unlinked) streams first. The rest can use ring muting.
+            for (int pass = 0; mute && pass < 3; pass++)
+                for (int i = 0; i < NT && k < GAME_MUTE_DECODERS; i++) {
+                    if (!T[i].ring) continue;
+                    int cls = T[i].stn == g_tuned && i >= NB ? 0 : (!T[i].stn || T[i].stn == g_tuned) ? 1 : 2;
+                    if (cls != pass) continue;
+                    int j = 0; while (j < k && want[j] != T[i].d) j++;
+                    if (j == k) want[k++] = T[i].d;
                 }
-            if (ml && (ml != last_ml || memcmp(want, last, sizeof want))) {
-                if (!game_mute_write(want)) memcpy(last, want, sizeof want);   // (the cave's page: protection lifted; a miss: next loop)
+            hooked = ml == last_ml && !memcmp(want, last, sizeof want);
+            if (!hooked && !game_mute_write(want)) {
+                memcpy(last, want, sizeof want);
+                hooked = 1;
             }
-            last_ml = ml;
+            // A failed update may have changed part of the list.
+            last_ml = hooked ? ml : 0;
         }
         uint64_t ts2 = now_ns();
-        int ti = (primary >= 0 && T[primary].ch == 2 && station) ? primary : gp, mute = atomic_load(&g_tvmute) && !ml;
+        int ti = (primary >= 0 && T[primary].ch == 2 && station) ? primary : gp;
+        uint32_t play[NT];
         for (int i = 0; i < NT; i++) {
             struct tgt *g = &T[i];
+            play[i] = g->lr;
             if (!g->ring) continue;
-            uint32_t w = rdw(g->hdr + 4);
-            if (w >= g->size) { g->ring = 0; if (i < NB) pend_key[i] = 0; continue; }   // (a re-find times from now)
-            if (w == g->lw) continue;
-            uint32_t n = (w + g->size - g->lw) % g->size;
-            g->nw++; if (!g->wmin || n < g->wmin) g->wmin = n; if (n > g->wmax) g->wmax = n;
-            int mine = i == primary || (g->ch == 1 && owned_by(station, g->key[0]));
-            // (any size up to the ring: a stream's first commits, or after a stall, are up to 3/4 of it)
-            int shade = g->cand && n && n < g->size && !(n & (g->ch == 2 ? 3 : 1)), on = shade && mute;
-            if (on && g->sh1 != ~0ull) { g->sh0 = g->wt; g->sh1 = ~0ull; }               // shadow from here on
-            if (!on && g->sh1 == ~0ull) g->sh1 = g->wt;                                   // up to here
-            int hid = on;
-            int ours_ok = i == primary && !atomic_load(&g_paused) && n <= g->size / 2;   // ours below writes it
-            if (hid && !ours_ok) {                                // a game station's chunk (or the game's, under ours): keep, zero
-                if (valid(g)) {
-                    hide(i, NULL, g->lw, n);
-                    uint32_t pr = rdw(g->hdr), lead = (g->lw + g->size - pr) % g->size;   // play position vs the chunk
-                    g->hid_n++;
-                    if (lead >= g->size - n) {                       // already inside it: the TV got part of it
-                        g->hid_late++;
-                        if (g_log) g_log("passthru: late chunk, stream %d, %u B, play %u B into it, %.0f ms after it resolved, chunk %u of it",
-                                         i, n, n - (g->size - lead), (now_ns() - g->t_res) / 1e6, g->hid_n);
-                    }
-                    else if (!g->lead_min || lead < g->lead_min) g->lead_min = lead;
-                } else { g->sh1 = g->wt; g->hid_bad++; }          // not the stream it was: stop shadowing
+            uint32_t pos[2];
+            if (rd(g->hdr, pos, sizeof pos)) continue;
+            uint32_t r = pos[0], w = pos[1], frame = g->ch * 2;
+            if (r >= g->size || w >= g->size || r % frame || w % frame) {
+                g->ring = 0;
+                if (i < NB) pend_key[i] = 0;
+                continue;
             }
-            if (mine && !atomic_load(&g_paused) && n && n <= g->size / 2 && !(n & 3)) {
-                int16_t ps = -1; rd(g->pl + 0x68, &ps, 2);
-                if (rq(g->pl + 0x60) == g->d && rq(g->d + 0x138) == g->hdr && rdw(g->d + 0x10c) == g->size && ps == g->sidx) {
-                    if (i == primary && g->ch == 2) {
-                        pop(buf, n); g_commits++;
-                        if (hid) { hide(i, buf, g->lw, n); memset(buf, 0, n); }   // ours: the audio to the shadow, zeros to the game
-                    }
-                    else if (i == primary) {                        // mono ring: n bytes = n/2 frames, from 2n bytes of stereo
+            uint32_t n = (w + g->size - g->lw) % g->size;
+            uint32_t passed = (r + g->size - g->lr) % g->size;
+            uint32_t queued = (w + g->size - r) % g->size;
+            uint64_t played = g->rt + passed;
+            if (played > g->wt + n) {   // the decoder reset underneath us
+                g->ring = 0;
+                continue;
+            }
+            int hide = mute;
+            if (mute && hooked) for (int k = 0; k < GAME_MUTE_DECODERS; k++) if (want[k] == g->d) { hide = 0; break; }
+            if (!hide) g->muted = 0;
+            int mine = n && n <= g->size / 2 && !atomic_load(&g_paused) &&
+                       (i == primary || (g->ch == 1 && !(n & 3) && owned_by(station, g->key[0])));
+            int silence = hide && (n || (!g->muted && queued));
+            int recheck = i >= NB && t >= g->t_check + 100000000ull;
+            if ((mine || silence || recheck) && !valid(g)) {
+                g->ring = 0;
+                if (silence) g->hid_bad++;
+                continue;
+            }
+            if (mine || silence || recheck) g->t_check = now_ns();
+
+            // Keep commits in a longer history. In the game's ring the next commit can overwrite
+            // bytes the mixer just played before this pass has copied them.
+            if (g->fresh) {
+                g->fresh = 0;
+                g->mem = g_tuned && g->stn == g_tuned;
+                uint32_t q = (uint32_t)g->wt;
+                uint32_t lost = q + n > g->size ? q + n - g->size : 0;
+                if (q > lost && !ring_read(g, (g->lr + lost) % g->size, buf, q - lost))
+                    pcm_remember(&g_history[i], lost, buf, q - lost);
+            }
+            if (n) {
+                g->nw++; if (!g->wmin || n < g->wmin) g->wmin = n; if (n > g->wmax) g->wmax = n;
+                if (mine && (i == primary || !hide)) {
+                    if (i == primary && g->ch == 2) { pop(buf, n); g_commits++; }
+                    else if (i == primary) {
                         static int16_t st2[RING];
                         pop((uint8_t *)st2, 2 * n); g_commits++;
                         int16_t *o = (int16_t *)buf;
                         for (uint32_t k = 0; k < n / 2; k++) o[k] = (int16_t)(((int32_t)st2[2 * k] + st2[2 * k + 1]) / 2);
                     } else memset(buf, 0, n);
-                    uint32_t a = n < g->size - g->lw ? n : g->size - g->lw;
-                    kernel_proc_copyin(g_pid, buf, (intptr_t)(g->ring + g->lw), a);
-                    if (n > a) kernel_proc_copyin(g_pid, buf + a, (intptr_t)g->ring, n - a);
+                    pcm_remember(&g_history[i], g->wt, buf, n);
+                    if (!hide) ring_write(g, g->lw, buf, n);
+                } else if (!ring_read(g, g->lw, buf, n)) pcm_remember(&g_history[i], g->wt, buf, n);
+            }
+            if (silence) {
+                // Silence even the queued portion on first discovery, when enabling Controller only,
+                // or when a decoder falls off the hook's list. Never zero bytes the mixer already consumed.
+                uint32_t pr, read = r;
+                if (!rd(g->hdr, &pr, sizeof pr) && pr < g->size && !(pr % frame)) {
+                    uint32_t advance = (pr + g->size - r) % g->size;
+                    played += advance < queued ? advance : queued;
+                    read = advance < queued ? pr : w;
+                }
+                uint32_t late = played > g->wt ? (uint32_t)(played - g->wt) : 0;
+                struct pcm_span span = pcm_mute_span(g->size, read, w, n, late, g->muted);
+                if (span.len && ring_write(g, span.at, g_zero, span.len)) { g->hid_bad++; g->muted = 0; }
+                else {
+                    if (!g->muted && span.len && g_log)
+                        g_log("passthru: stream %d muted from now (%.1f ms queued)", i, span.len / (frame * 48.0));
+                    g->muted = span.len || g->muted;
+                    if (n) {
+                        g->hid_n++;
+                        if (late) {
+                            g->hid_late++;
+                            if (g_log) g_log("passthru: late chunk, stream %d, %u B, play %u B into it, %.0f ms after it resolved, chunk %u of it",
+                                             i, n, late, (now_ns() - g->t_res) / 1e6, g->hid_n);
+                        } else {
+                            uint32_t lead = (g->lw + g->size - read) % g->size;
+                            if (!g->lead_min || lead < g->lead_min) g->lead_min = lead;
+                        }
+                    }
                 }
             }
-            // the mirror (the tee reads the played bytes from it: in the ring they last only ~15 ms past the play position,
-            // the decoder writes up to 27 KB ahead in 30 KB; a late pass read newer audio there: a splice, heard as crackle)
-            if (n && n < g->size && g->size <= RING && !hid && (g->cand || g->mem || i == ti)) {
-                if (!g->mir) { g->mir = 1; g->mir0 = g->wt; }
-                uint32_t a = n < g->size - g->lw ? n : g->size - g->lw;
-                if (rd(g->ring + g->lw, g_shadow[i] + g->lw, a) || (n > a && rd(g->ring, g_shadow[i], n - a))) { g->mir = 0; }
-            } else if (n && !hid) g->mir = 0;
+            play[i] = r;
             g->wt += n;
             g->lw = w;
         }
         uint64_t ts3 = now_ns();
-        // The tee (the controller in the car): what the car stereo plays, as it plays it. Header +0 is the play position
-        // (it moves 256 frames at a time); the bytes just played stay in the ring until the decoder wraps round to them
-        // (it writes at +4, ahead). Following it, not the commits (73..147 ms ahead, varying), keeps the copy in step.
+        // Read what the game consumed, even if its ring has already wrapped. The played and
+        // committed offsets came from the same header read so the copy cannot run past its history.
         for (int i = 0; i < NT; i++) {
             struct tgt *g = &T[i];
             if (!g->ring) continue;
-            uint32_t r = rdw(g->hdr);
-            if (r >= g->size) continue;
-            uint32_t n = (r + g->size - g->lr) % g->size;
+            uint32_t r = play[i], n = (r + g->size - g->lr) % g->size;
             if (n) { uint64_t tn = now_ns(); if (!g->nr) g->rt0 = tn; g->rt1 = tn; g->nr++; if (!g->rmin || n < g->rmin) g->rmin = n; if (n > g->rmax) g->rmax = n; }
-            if ((i == ti || g->mem) && atomic_load(&g_tee) && n && n < g->size && !(n & (g->ch == 2 ? 3 : 1))) {
-                static uint8_t pb[RING];
-                uint32_t a = n < g->size - g->lr ? n : g->size - g->lr;
-                if (g->size <= RING && ((g->rt >= g->sh0 && g->rt < g->sh1) || (g->mir && g->rt >= g->mir0))) {   // muted / mirrored
-                    memcpy(pb, g_shadow[i] + g->lr, a); if (n > a) memcpy(pb + a, g_shadow[i], n - a);
-                } else {
-                    rd(g->ring + g->lr, pb, a);
-                    if (n > a) rd(g->ring, pb + a, n - a);
-                }
-                fifo_put(i, (const int16_t *)pb, g->ch == 2 ? n / 4 : n / 2, g->ch);
+            if ((i == ti || g->mem) && atomic_load(&g_tee) && n) {
+                static int16_t pcm[RING / 2];
+                uint32_t got = pcm_recall(&g_history[i], g->rt, (uint8_t *)pcm, n);
+                missing_pcm += (n - got) / (g->ch * 2);
+                fifo_put(i, pcm, n / (g->ch * 2), g->ch);
             }
             g->rt += n;
             g->lr = r;
@@ -802,7 +869,7 @@ static void *thread(void *arg) {
                   sm[0] / 1e6 / nn, mx[0] / 1e6, sm[1] / 1e6 / nn, mx[1] / 1e6, sm[2] / 1e6 / nn, mx[2] / 1e6, sm[3] / 1e6 / nn, mx[3] / 1e6, (unsigned long)nn);
             memset(mx, 0, sizeof mx); memset(sm, 0, sizeof sm); nn = 0; } }
         watch_tick(t);
-        if (atomic_load(&g_tee)) mix_out(ti); else for (int i = 0; i < NT; i++) g_fn[i] = 0;
+        if (atomic_load(&g_tee)) mix_out(ti); else for (int i = 0; i < NT; i++) T[i].fifo_frames = 0;
         usleep(1000);
     }
     return arg;

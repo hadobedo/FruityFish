@@ -2,6 +2,7 @@
 
 ## 0.2.2
 
+- Fixed controller-only radio bleeding onto the TV at track changes, and controller audio crackling or drifting out of sync during long sessions.
 - Dialogue, gunshots and other game sounds no longer get muffled while the radio plays on foot, game stations included. Set `headphone_muffle=1` in `radio.txt` to keep the game's headphones effect.
 - Your music follows the game's radio fades when you listen on foot or through the controller speaker.
 
