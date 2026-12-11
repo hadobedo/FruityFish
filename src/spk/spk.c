@@ -5,6 +5,7 @@
 // game: TV, controller speaker or both (foot_out). In the car the game plays the radio; with pad_car on, the
 // controller speaker gets a copy of it too. The service is injected once (it then stays, idle, until SPK_QUIT).
 #include <stdio.h>
+#include <stdlib.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -66,7 +67,45 @@ static int buffer_level(uint32_t *frames) {
     L("spk: no buffer reply");
     return -1;
 }
-static void drop(void) { if (g_fd >= 0) close(g_fd); g_fd = -1; pt_tvmute(0); g_route = -1; g_sent_vol = -1; g_sent_padvol = -1; g_sent_sync = -100000; }
+// The controller speaker turns a step in its signal into a pop and a buzz you feel in your hands: what goes to the
+// service starts with a FADE ramp up from silence and ends with one down to it (the last frame sent, faded out), and a
+// flush / route / sync change waits until the service has played that ramp (drain).
+#define FADE 720                                   // 15 ms
+static int16_t g_lastf[2];                         // the last frame sent
+static int g_live;                                 // PCM went out since the last ramp to silence
+static long g_fin;                                 // frames into the fade-in (FADE: none running)
+static double g_sent_t = -1;                       // when PCM last went out (CLOCK_MONOTONIC s)
+static void drop(void) { if (g_fd >= 0) close(g_fd); g_fd = -1; pt_tvmute(0); g_route = -1; g_sent_vol = -1; g_sent_padvol = -1; g_sent_sync = -100000;
+                         g_live = 0; g_fin = 0; }
+
+static double mono_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static float ramp(long i) { float x = (float)i / FADE; return x * x * (3 - 2 * x); }   // 0..1, smooth at both ends
+static void fade_in(int16_t *p, long n) {
+    for (long i = 0; i < n && g_fin < FADE; i++, g_fin++) { float g = ramp(g_fin); p[2 * i] = (int16_t)(p[2 * i] * g); p[2 * i + 1] = (int16_t)(p[2 * i + 1] * g); }
+}
+static int fade_tail(void) {   // after what the service holds: the last frame down to silence; what comes next fades in
+    if (g_fd < 0 || !g_live) return 0;
+    static int16_t t[FADE * 2];
+    for (long i = 0; i < FADE; i++) { float g = ramp(FADE - 1 - i); t[2 * i] = (int16_t)(g_lastf[0] * g); t[2 * i + 1] = (int16_t)(g_lastf[1] * g); }
+    g_live = 0; g_fin = 0; g_sent_t = mono_now();
+    return msg(SPK_PCM, FADE * 4, t);
+}
+// wait until the service has played what it holds (it drops it on a flush or a route change); delay: also until it is
+// out of the controller's delay line (the sync: a sync or route change resets that line)
+static int drain(int delay) {
+    if (g_fd < 0 || g_sent_t < 0 || mono_now() - g_sent_t > 1.5) return 0;   // (silent for a while: nothing left)
+    int d = delay && (g_route & SPK_PAD) && g_sent_sync > -100000 ? abs(g_sent_sync) : 0;
+    if (d > 500) d = 500;
+    if (g_svc < 6) { usleep((unsigned)(150 + d) * 1000); return 0; }
+    for (int i = 0; i < 40; i++) {
+        uint32_t lv = 0; if (buffer_level(&lv)) return -1;
+        if (lv < 256) break;                               // (one grain: the service pads it with silence)
+        usleep(lv > 48 * 20 ? 20000 : lv * 1000 / 48);
+    }
+    usleep((unsigned)(12 + d) * 1000);                     // the port's last grains (and the delay line)
+    return 0;
+}
+static int soft_stop(int delay) { return fade_tail() || drain(delay) ? -1 : 0; }
 
 static int try_connect(void) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
@@ -141,7 +180,8 @@ static atomic_int g_hold;
 static void *thread(void *arg) {
     static int16_t buf[1024 * 2];
     double retry_at = 0;
-    int last_mode = -1, primed = 0;
+    int last_mode = -1, primed = 0, stop = 0;
+    double fed_t = 0, stall_q = 0;   // input last came (or the service was full); the last level check of a stall
     double last_in = 0, last_msg = 0, stat_t = 0, log_t = 0;
     double duck_poll = 0, duck_seen = 0;
     float duck = 1.0f;
@@ -184,11 +224,14 @@ static void *thread(void *arg) {
         if (mode != last_mode) {
             L("spk: %s", mode == 1 ? "on foot: playing through the speaker service" : mode == 2 ? (ours ? "in the car: copy to the controller" : veh ? "in the car: copy of the game station to the controller" : "on foot: copy of the game station to the controller") : "game radio only");
             last_mode = mode; primed = 0; atomic_store(&g_mode_now, mode);
-            duck_poll = 0;
-            if (g_fd >= 0 && msg(SPK_FLUSH, 0, NULL)) drop();   // nothing of the last mode plays in this one
+            duck_poll = 0; stop = 1;
         }
         pt_tee(car);
         pt_divert(foot);   // first: in the car the game's ring must get our audio (and the tee its copy) while we wait
+        // nothing of the last mode plays in this one: it fades out and plays out (delay line too: route and sync change
+        // next), then the rest is dropped. (A plain flush cut the controller to silence: a pop and a buzz, each time
+        // you got in or out or the radio went on or off)
+        if (stop) { stop = 0; if (g_fd >= 0 && (soft_stop(1) || msg(SPK_FLUSH, 0, NULL))) drop(); }
         // Routing applies before a stream resolves and stays in effect through gaps between clips.
         int mute = veh ? atomic_load(&g_padcar) == 2 : (out & 3) == SPK_PAD;
         pt_tvmute(mute && want && g_fd >= 0 && pt_radio_on());
@@ -210,6 +253,8 @@ static void *thread(void *arg) {
             primed = 0;
             if (now < retry_at || ensure()) { pt_divert(0); if (now >= retry_at) retry_at = now + 5; usleep(50000); continue; }
         }
+        // skip / an output setting: drop the service's ~1 s too (faded out first: the route may change right after)
+        if (atomic_exchange(&g_flush, 0)) { primed = 0; if (soft_stop(1) || msg(SPK_FLUSH, 0, NULL)) { drop(); continue; } }
         if (route != g_route) { if (msg(SPK_ROUTE, (uint32_t)route, NULL)) { drop(); continue; } g_route = route; }
         // Both service routes take PCM before the game's category gain. Apply it at the output ports so
         // it also reaches audio already buffered by the service. The game's decoder feed stays upstream.
@@ -229,13 +274,12 @@ static void *thread(void *arg) {
         int sync = atomic_load(&g_sync);
         if (car) { int d = atomic_load(&g_carlead) + (ours ? atomic_load(&g_ourlead) : 0) - sync - (COPY_PRIME - 1536) / 48; sync = d < 0 ? 0 : d > 500 ? -500 : -d; }   // account for the buffer in the user's delay
         if (sync != g_sent_sync) { if (msg(SPK_SYNC, (uint32_t)(int32_t)sync, NULL)) { drop(); continue; } g_sent_sync = sync; }
-        if (atomic_exchange(&g_flush, 0)) { primed = 0; if (msg(SPK_FLUSH, 0, NULL)) { drop(); continue; } }   // skip: drop the service's ~1 s too
         int gz = pt_game_paused();                     // the pause menu: stop now (drop the service's ~1 s), hold our
-        if (gz != g_gz) { g_gz = gz; if (gz && msg(SPK_FLUSH, 0, NULL)) { drop(); continue; } }   // queue: the song resumes
+        if (gz != g_gz) { g_gz = gz; if (gz && (soft_stop(0) || msg(SPK_FLUSH, 0, NULL))) { drop(); continue; } }   // queue: the song resumes
         if (gz) { primed = 0; usleep(20000); continue; }                      // where it stopped
         if (car) {
             double t = now;
-            if (primed && pt_tee_avail() == 0 && t - last_in > 0.15) { primed = 0; if (msg(SPK_FLUSH, 0, NULL)) { drop(); continue; } }
+            if (primed && pt_tee_avail() == 0 && t - last_in > 0.15) { primed = 0; if (soft_stop(0) || msg(SPK_FLUSH, 0, NULL)) { drop(); continue; } }
             if (!primed) {
                 if (pt_tee_avail() < COPY_PRIME) { usleep(1000); continue; }
                 pt_tee_keep(COPY_PRIME); primed = 1; last_in = t; stat_t = t + 0.15;
@@ -259,12 +303,23 @@ static void *thread(void *arg) {
         if (foot && g_svc >= 6 && pt_buffered() > 0) {
             uint32_t buffered;
             if (buffer_level(&buffered)) { drop(); continue; }
-            if (buffered >= 4800) { usleep(4000); continue; }
+            if (buffered >= 4800) { fed_t = now; usleep(4000); continue; }
         }
         long n = foot ? pt_take(buf, 1024) : pt_tee_take(buf, COPY_IN);
-        if (n <= 0) { usleep(car ? 1000 : 5000); continue; }
+        if (n <= 0) {
+            // no input (the game station's stream gone getting in / out of a car, a gap between our tracks): before the
+            // service runs dry (it pads with silence: a cut), end what it holds with the ramp down
+            if (g_live && now - fed_t > 0.02 && now - stall_q >= 0.005) {
+                stall_q = now; uint32_t lv = 0; int low;
+                if (g_svc >= 6) { if (buffer_level(&lv)) { drop(); continue; } low = lv < 1440; }   // under 30 ms left
+                else low = now - fed_t > 0.07;
+                if (low && fade_tail()) { drop(); continue; }
+            }
+            usleep(car ? 1000 : 5000); continue;
+        }
+        fed_t = now;
         if (car) last_in = now;
-        const int16_t *pcm = buf;
+        int16_t *pcm = buf;
         if (car && g_svc >= 6) {
             static int16_t rs[1024 * 2];
             long m = copy_clock_pcm(&clock, buf, n, rs);
@@ -273,11 +328,13 @@ static void *thread(void *arg) {
             if (!n) continue;
         }
         last_msg = now;
+        fade_in(pcm, n);
         if (car) cap_put(pcm, n);
-        if (msg(SPK_PCM, (uint32_t)n * 4, pcm)) { L("spk: lost the speaker service (%d)", errno); drop(); pt_divert(0); }
+        if (msg(SPK_PCM, (uint32_t)n * 4, pcm)) { L("spk: lost the speaker service (%d)", errno); drop(); pt_divert(0); continue; }
+        g_lastf[0] = pcm[2 * (n - 1)]; g_lastf[1] = pcm[2 * (n - 1) + 1]; g_live = 1; g_sent_t = now;
     }
     pt_divert(0); pt_tee(0); pt_tvmute(0);
-    if (g_fd >= 0) { msg(SPK_ROUTE, 0, NULL); drop(); }
+    if (g_fd >= 0) { soft_stop(1); msg(SPK_ROUTE, 0, NULL); drop(); }
     return arg;
 }
 
