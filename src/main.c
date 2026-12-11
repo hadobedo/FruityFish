@@ -121,7 +121,7 @@ static void load_settings(void) {
                   "station=vault\n"
                   "# foot=1: keep playing on foot (without the game's headphones), through foot_out: tv, pad (the controller\n"
                   "# speaker) or both. pad_car=1: the controller speaker also plays in the car, 2: only it (the TV silent). foot_volume: 0..100\n"
-                  "# headphone_muffle=1: keep the game's muffling while your music plays with in-game headphones equipped\n"
+                  "# headphone_muffle=1: keep the game's muffling of the world while the radio plays on in-game headphones\n"
                   "headphone_muffle=0\n"
                   "# sync_ms: lines the controller up with the TV: < 0 holds the controller back (a TV on Bluetooth speakers is late),\n# > 0 holds the TV back (on foot, TV + Controller)\n"
                   "foot=1\nfoot_out=tv\npad_car=0\nfoot_volume=60\nsync_ms=0\npocket=1\n", f);
@@ -1154,8 +1154,14 @@ static int poll_game(void) {
         g_follow_t = t;
         int v = pt_in_vehicle();
         if (g_game_ok) {
-            int speaker = !v && !g_paused && !g_headphone_muffle && spk_mode() == 1 && spk_connected();
-            game_foot_mix(!v, speaker ? (g_station ? g_station : game_tuned()) : 0);
+            // on foot: no headphone muffle for the station playing (ours through the speaker service, or a game
+            // station on the game's own headphones), unless headphone_muffle=1 (then only our no-headphones radio)
+            uint64_t st = 0;
+            if (!v && !g_headphone_muffle) {
+                int ours = !g_paused && spk_mode() == 1 && spk_connected();
+                st = ours && g_station ? g_station : game_tuned();
+            }
+            game_foot_mix(!v, st);
         }
         if (g_game_ok && g_station) {   // in / out of a vehicle: one station. The station the radio you left played (the car's
             // radio, or the on-foot one) goes to the radio you get to, once the game has switched (it picks its own: the

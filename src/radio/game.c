@@ -1532,7 +1532,7 @@ static int foot_mix_hook(void) {
 
 void game_foot_mix(int on_foot, uint64_t speaker_station) {
     // 0: stock mix. 1: skip it for our power request without headphones. A station pointer also skips it
-    // while that station plays our music through the speaker service, including with headphones equipped.
+    // while the on-foot radio plays that station (ours, or a game station), including with headphones equipped.
     uint64_t state = on_foot ? (speaker_station ? speaker_station : 1) : 0;
     if (state == g_foot_mix_state) return;
     if (!g_foot_mix_data) {
