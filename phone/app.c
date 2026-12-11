@@ -63,7 +63,7 @@ static void split(const char *s, char *artist, char *title, size_t n) {   // "Ar
 
 // the speaker settings (Settings page): the radio's "spk" reply "foot <0|1> out <tv|pad|both> padcar <0|1> vol <n> sync <ms> svc <0|1>"
 static int g_media = -1;   // the game's Media level (0..10: the Volume pill), -1 unknown (the on-foot volume then)
-static int g_muffle;   // the game's headphones muffle the world (Settings)
+static int g_muffle, g_car = 1;   // g_car: Settings "In a vehicle" not Off   // the game's headphones muffle the world (Settings)
 static int g_split, g_mf = -1, g_mc = -1, g_veh, g_overall = -1, g_padv = -1, g_psvc;   // g_padv: the controller's level (Settings), g_psvc: the service can set it   // separate on-foot / vehicle levels (Settings): on, each
                                                                     // (0..10, -1 not yet); in a vehicle; the game's Overall
 static int g_foot = 1, g_padcar, g_sync, g_pocket, g_vol = 60, g_mode, g_radio = -1;
@@ -71,12 +71,12 @@ static char g_delay_tx[32] = " ", g_status[160] = " ", g_station[64], g_footout[
 static int g_idle;   // the radio holds our track (another station, radio off, the pause menu)
 static int g_page; static char g_out[8] = "tv";
 static void speaker_poll(void) {
-    char r[256], out[8] = "", tx[96]; int foot, padcar, vol, sync, svc = 0, lead = 0, pocket = 0, mode = 0, radio = -1, veh = 0, media = -1, split = 0, mf = -1, mc = -1, overall = -1, padv = -1, psvc = 0, muffle = 0;
-    if (radio_cmd("spk", r, sizeof r) || sscanf(r, "foot %d out %7s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d",
-                                                &foot, out, &padcar, &vol, &sync, &svc, &lead, &pocket, &mode, &radio, &veh, &media, &split, &mf, &mc, &overall, &padv, &psvc, &muffle) < 5) {
+    char r[256], out[8] = "", tx[96]; int foot, padcar, vol, sync, svc = 0, lead = 0, pocket = 0, mode = 0, radio = -1, veh = 0, media = -1, split = 0, mf = -1, mc = -1, overall = -1, padv = -1, psvc = 0, muffle = 0, car = 1;
+    if (radio_cmd("spk", r, sizeof r) || sscanf(r, "foot %d out %7s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d",
+                                                &foot, out, &padcar, &vol, &sync, &svc, &lead, &pocket, &mode, &radio, &veh, &media, &split, &mf, &mc, &overall, &padv, &psvc, &muffle, &car) < 5) {
         snprintf(g_footout, sizeof g_footout, "Radio not running"); snprintf(g_delay_tx, sizeof g_delay_tx, " "); snprintf(g_status, sizeof g_status, " "); return;
     }
-    g_foot = foot; g_padcar = padcar; g_sync = sync; g_pocket = pocket; g_vol = vol; g_mode = mode; g_radio = radio; g_media = media; g_split = split; g_mf = mf; g_mc = mc; g_veh = veh; g_overall = overall; g_padv = padv; g_psvc = psvc; g_muffle = muffle;
+    g_foot = foot; g_padcar = padcar; g_sync = sync; g_pocket = pocket; g_vol = vol; g_mode = mode; g_radio = radio; g_media = media; g_split = split; g_mf = mf; g_mc = mc; g_veh = veh; g_overall = overall; g_padv = padv; g_psvc = psvc; g_muffle = muffle; g_car = car;
     snprintf(g_out, sizeof g_out, "%s", out);
     snprintf(g_footout, sizeof g_footout, "%s", !foot ? "Off" : !strcmp(out, "both") ? "TV + Controller" : !strcmp(out, "pad") ? "Controller" : "TV");
     if (sync < 0) snprintf(g_delay_tx, sizeof g_delay_tx, "%d ms", -sync);
@@ -146,7 +146,8 @@ static void page_texts(void) {   // the slots shared between pages (layout.py: w
 static int g_tri = 1;   // Triangle opens us (the switch on page 0)
 static int g_widget = 1;   // the home screen widget (the card) shown; off while <dir>/widget-off exists
 static int bits(void) {   // INT(2) above bits 0, 1: the switches (layout.py STATE); padcar 2 = the controller alone in the car
-    return g_tri << 2 | g_widget << 3 | g_foot << 4 | (g_padcar > 0) << 5 | g_pocket << 6 | (g_padcar == 2) << 7; }
+    // the car row: bit 5 alone TV + Controller, 5 and 7 Controller, 7 alone Off, neither TV
+    return g_tri << 2 | g_widget << 3 | g_foot << 4 | (g_car && g_padcar > 0) << 5 | g_pocket << 6 | (!g_car || g_padcar == 2) << 7; }
 static char g_tri_off[160];
 static char g_light_on[160]; static int g_light;   // <phone dir>/light: light mode (the Dark switch off)
 static char g_widget_off[160];
@@ -425,9 +426,13 @@ void app_event(int ev) {
         g_widget = !g_widget; phone_card_show(g_widget); phone_log("home screen widget %s", g_widget ? "shown" : "hidden");
         if (g_widget) unlink(g_widget_off); else { FILE *f = fopen(g_widget_off, "w"); if (f) fclose(f); }
         break;
-    case EV_FF_PADCAR: {            // in the car: TV, TV + Controller, Controller (the TV silent); < > step, Cross = >
+    case EV_FF_PADCAR: {            // in the car: Off, TV, TV + Controller, Controller (the TV silent); < > step, Cross = >
         static const char *const pc[3] = {"padcar off", "padcar on", "padcar only"};
-        g_padcar = (g_padcar + (left ? 2 : 1)) % 3; radio_cmd(pc[g_padcar], NULL, 0); phone_log("%s", pc[g_padcar]); break; }
+        int k = !g_car ? 0 : 1 + g_padcar;
+        k = (k + (left ? 3 : 1)) % 4;
+        if (!k) { g_car = 0; radio_cmd("vehicle off", NULL, 0); phone_log("in a vehicle: off"); break; }
+        if (!g_car) { g_car = 1; radio_cmd("vehicle on", NULL, 0); }
+        g_padcar = k - 1; radio_cmd(pc[g_padcar], NULL, 0); phone_log("%s", pc[g_padcar]); break; }
     case EV_FF_FOOTOUT: {           // on foot: Off, TV, Controller, TV + Controller
         static const char *const fo[4] = {"off", "tv", "pad", "both"};
         int k = !g_foot ? 0 : !strcmp(g_out, "tv") ? 1 : !strcmp(g_out, "pad") ? 2 : 3;

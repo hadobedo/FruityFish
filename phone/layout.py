@@ -9,7 +9,7 @@ Values (app.c):
   INT(6): bit 0 station shuffle on, bit 1 separate on-foot / vehicle volume, bit 2 headphones muffle (Settings)
   INT(0) / INT(1): the track's elapsed / length ms; length 0 (a game station: always) hides the bar and times (Settings: the controller delay and its max)
   INT(2) (STATE): bit 0 playing, 1 shuffle, 2 Triangle opens us, 3 the home screen widget, 4 radio on foot, 5 the controller in
-         the car, 6 pocket radio, 7 the car: the controller alone
+         the car, 6 pocket radio, 7 the car: the controller alone (7 without 5: the car Off)
   TEXT(0) title, TEXT(1) artist (also the home screen card's)
   lists (Browse, Up Next, Radio, Sources): TEXT(2) the rows' first lines (white), TEXT(3) their second lines (gray), TEXT(5)
          the right column (a track's length, >, "Playing"); "~n~" between lines, the range line under the rows
@@ -358,8 +358,8 @@ OUT_VW, OUT_SIZE = 360, pt(15)
 assert text_w('TV + Controller', OUT_SIZE) <= OUT_VW, 'where-it-plays values: widen OUT_VW or shrink OUT_SIZE'
 assert X + text_w('In a vehicle', pt(17)) + 16 <= W - (X + 56 + OUT_VW + 56), 'where-it-plays values: the box runs into the title'
 def car_row():
-    """In a vehicle: TV, TV + Controller, Controller (three labels shown by STATE bits 5 and 7, inside the stepper)."""
-    choices = [('Tv', 'TV', [v for v in V8 if not v & 32]), ('Both', 'TV + Controller', [v for v in V8 if v & 32 and not v & 128]),
+    """In a vehicle: Off, TV, TV + Controller, Controller (four labels shown by STATE bits 5 and 7, inside the stepper)."""
+    choices = [('Off', 'Off', [v for v in V8 if v & 128 and not v & 32]), ('Tv', 'TV', [v for v in V8 if not v & 32 and not v & 128]), ('Both', 'TV + Controller', [v for v in V8 if v & 32 and not v & 128]),
                ('Pad', 'Controller', [v for v in V8 if v & 32 and v & 128])]
     labels = [label('TXT_CarOut%s' % n, t, 'WIDGET_SUBHEADER_TEXT', LP(OUT_VW, ha='HALIGN_RIGHT', va='VALIGN_CENTER', m=(0, 0, X + 56, 0)),
                     color=GRAY, size=OUT_SIZE, halign='CENTER', binding=bind_alpha(STATE, {v: 100 for v in on}, default=0)) for n, t, on in choices]

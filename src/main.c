@@ -70,6 +70,7 @@ static char g_srcs[64] = "jellyfin,plex,local";   // radio.txt sources=: the ena
 static int g_pocket;   // the phone shows the game station the car plays (pocket radio)
 static int g_foot = 1, g_foot_out = SPK_TV, g_pad_car, g_foot_vol = 60, g_sync_ms, g_car_lead = -30, g_our_lead = 0;   // the speaker service (spk/)
 static int g_headphone_muffle;
+static int g_car = 1;   // Settings "In a vehicle": Off (0) pauses the music and turns the vehicle's radio off when you get in
 // car_lead_ms / our_lead_ms: measured by ear in the car (controller vs the car radio): all stations / ours on top
 // Its volume follows the game's Media level (Settings > Audio: the radio everywhere) times Overall; foot_volume is a
 // trim on top (60: the game's radio plays our PCM quieter than full scale, so 10 here sounds like the car radio).
@@ -124,7 +125,8 @@ static void load_settings(void) {
                   "# headphone_muffle=1: keep the game's muffling of the world while the radio plays on in-game headphones\n"
                   "headphone_muffle=0\n"
                   "# sync_ms: lines the controller up with the TV: < 0 holds the controller back (a TV on Bluetooth speakers is late),\n# > 0 holds the TV back (on foot, TV + Controller)\n"
-                  "foot=1\nfoot_out=tv\npad_car=0\nfoot_volume=60\nsync_ms=0\npocket=1\n", f);
+                  "# car=0: in a vehicle the music pauses and the vehicle's radio goes off (foot=0: the same on foot)\n"
+                  "foot=1\ncar=1\nfoot_out=tv\npad_car=0\nfoot_volume=60\nsync_ms=0\npocket=1\n", f);
             fclose(f);
         }
         return;
@@ -141,6 +143,7 @@ static void load_settings(void) {
         else if (!strncmp(l, "skip=", 5)) { snprintf(g_skip, sizeof g_skip, "%.7s", l + 5); g_skip[strcspn(g_skip, "\r\n")] = 0; }
         else if (!strncmp(l, "station=", 8)) g_station_mode = strncmp(l + 8, "tuned", 5) != 0;
         else if (!strncmp(l, "foot=", 5)) g_foot = atoi(l + 5) != 0;
+        else if (!strncmp(l, "car=", 4)) g_car = atoi(l + 4) != 0;
         else if (!strncmp(l, "headphone_muffle=", 17)) g_headphone_muffle = atoi(l + 17) != 0;
         else if (!strncmp(l, "foot_out=", 9)) g_foot_out = out_of(l + 9);
         else if (!strncmp(l, "pad_car=", 8)) { g_pad_car = atoi(l + 8); if (g_pad_car < 0 || g_pad_car > 2) g_pad_car = 1; }
@@ -443,6 +446,8 @@ static void pause_foot(int pause) {
     if (pause && pt_radio_on()) { if (!game_foot_radio(0)) { g_pause_off = 1; L("paused: the on-foot radio off"); } }
     else if (!pause && g_pause_off) { g_pause_off = 0; if (!game_foot_radio(1)) L("playing: the on-foot radio on again"); }
 }
+static int g_place_off, g_place_resume;   // where you are is set to Off (Settings); it paused the music (play again elsewhere)
+static double g_place_t;
 static void apply_pause(void) {
     int eff = g_user_pause;
     if (eff == g_paused) return;
@@ -482,6 +487,12 @@ static int do_cmd(const char *c) {
         const char *m = c + 4; while (*m == ' ') m++;
         g_mode_car = strncmp(m, "always", 6) != 0;
         L("mode %s (no effect)", g_mode_car ? "car" : "always");
+        return C_NONE;
+    }
+    if (!strncmp(c, "vehicle", 7)) {   // "vehicle on|off": Settings "In a vehicle" Off
+        g_car = strstr(c + 7, "on") != NULL || strchr(c + 7, '1') != NULL;
+        save_setting("car", g_car ? "1" : "0");
+        L("in a vehicle: %s", g_car ? "plays" : "off");
         return C_NONE;
     }
     if (!strncmp(c, "muffle", 6)) {   // "muffle on|off": the game's headphones muffle the world while its radio plays on foot
@@ -652,6 +663,7 @@ static int do_cmd(const char *c) {
     if (!strncmp(c, "iconload", 8)) { if (g_game_ok) { int r = game_icon_load(); L("icons: load %d", r); } return C_NONE; }
     if (!strncmp(c, "tunediag", 8)) { if (g_game_ok) game_tune_diag(); return C_NONE; }
     if (!strncmp(c, "trackinfo", 9)) { if (g_game_ok) game_track_diag(); return C_NONE; }
+    if (!strncmp(c, "pause", 5) || !strncmp(c, "resume", 6)) g_place_resume = 0;   // by hand: kept where you go
     if (!strncmp(c, "pause", 5)) { g_user_pause = 1; g_pause_hand = 1; apply_pause(); notify("%s paused", APP_NAME); }
     else if (!strncmp(c, "resume", 6)) { g_user_pause = 0; g_pause_hand = 0; apply_pause(); notify("%s playing", APP_NAME); }
     else if (!strncmp(c, "vol", 3)) { g_volume = atoi(c + 3); L("volume %d (stored; the game's radio volume applies)", g_volume); }
@@ -1071,9 +1083,9 @@ static int poll_cmd(void) {
         }
         else if (!strncmp(c, "diag", 4)) m = diag(a, sizeof a);
         else if (!strncmp(c, "spk", 3))   // the speaker settings (phone app's Settings page)
-            m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d", g_foot,
+            m = snprintf(a, sizeof a, "foot %d out %s padcar %d vol %d sync %d svc %d carlead %d pocket %d mode %d radio %d veh %d media %d split %d mf %d mc %d overall %d pad %d psvc %d muffle %d car %d", g_foot,
                          out_name(g_foot_out), g_pad_car, g_foot_vol, g_sync_ms, spk_connected(), g_car_lead, g_pocket, spk_mode(),
-                         g_game_ok ? pt_radio_on() : -1, g_game_ok ? pt_in_vehicle() : 0, g_media, g_split, g_lvl_foot, g_lvl_car, g_overall, g_pad_vol, spk_version() >= 7, g_headphone_muffle);
+                         g_game_ok ? pt_radio_on() : -1, g_game_ok ? pt_in_vehicle() : 0, g_media, g_split, g_lvl_foot, g_lvl_car, g_overall, g_pad_vol, spk_version() >= 7, g_headphone_muffle, g_car);
         if (m >= 0) {
             if (m > (int)sizeof a - 1) m = (int)sizeof a - 1;
             sendto(g_ctl, a, (size_t)m, 0, (struct sockaddr *)&from, fl);
@@ -1181,6 +1193,23 @@ static int poll_game(void) {
             }
             veh = v;
             split_tick(v);
+            {   // Settings "Off" for where you are: the music pauses and that radio goes off (retried 3 s: getting in, the
+                // game turns the vehicle's radio on itself); where it's on again, the music plays again if this paused it
+                int off = v ? !g_car : !g_foot;
+                if (off && !g_place_off) {
+                    g_place_off = 1; g_place_t = t; carry = 0;
+                    if (!g_user_pause) { g_user_pause = 1; g_pause_hand = 1; apply_pause(); g_place_resume = 1; }
+                    L("%s is set to Off: paused, its radio off", v ? "in a vehicle" : "on foot");
+                } else if (!off && g_place_off) {
+                    g_place_off = 0;
+                    if (g_place_resume && g_user_pause) { g_user_pause = 0; g_pause_hand = 0; apply_pause(); L("%s: playing again", v ? "in a vehicle" : "on foot"); }
+                    g_place_resume = 0;
+                }
+                static double po_t;
+                if (g_place_off && g_user_pause && t - g_place_t < 3 && on && t - po_t > 0.3) {
+                    po_t = t; carry = 0; if (!(v ? game_car_power(0) : game_foot_radio(0))) { if (!v) g_pause_off = 1; L("off here: the %s radio off", v ? "vehicle's" : "on-foot"); }
+                }
+            }
             if (g_rstop && on && tn) g_rstop = 0;   // a radio plays again (the wheel, a running car): not stopped
             {   // the game's radio comes on our station (picked on the wheel, a car tuned to it): ours plays
                 static int was = -1; int now = on && tn == g_station;
