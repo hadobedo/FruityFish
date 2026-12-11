@@ -15,9 +15,7 @@ It's its own station on the radio wheel, with your album art, plus a phone app f
 - Separate TV and DualSense volume
 
 <p align="center">
-  <img src="docs/readme/station.jpg" alt="A game station playing, changed from the phone" width="32%">
-  <img src="docs/readme/upnext.jpg" alt="Up Next" width="32%">
-  <img src="docs/readme/settings.jpg" alt="Settings: where the music plays, DualSense delay and volume" width="32%">
+  <img src="docs/readme/tabs.jpg" alt="The phone app: a game station playing, Up Next and Settings" width="100%">
 </p>
 
 ## How to use
