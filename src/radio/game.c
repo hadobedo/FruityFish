@@ -511,7 +511,9 @@ void game_station_label(const char *text) {
 int game_mute_hook(int on);
 static void foot_unhook(void);
 static void wheel_gate_out(void);
+int game_car_power(int on);
 void game_station_restore(void) {
+    game_car_power(1);   // the vehicle's radio as the game had it
     game_mute_hook(0);
     wheel_gate_out();
     foot_unhook();
@@ -1732,11 +1734,74 @@ int game_prearm(uint64_t st, int veh) {
     return r < 0 ? r : 1;
 }
 
-int game_car_power(int on) {   // the player's vehicle's radio on / off (its power request's top entry)
-    uint64_t V = veh_emitter(0);
+// ---- the vehicle's radio off (ours), and given back ----
+// Off: the power request list's top entry (the game's own, usually the vehicle default owner 3 prio 3) set to off; its
+// value before is kept to give back. With no entry: one of ours (owner -1), taken out again when given back.
+// In a vehicle the game's radio-active flag (R_ON, 0x6C7FC0 -> 0x6C8BDE) latches: with the vehicle's radio not on it
+// returns its own last value while robj+0x100B is set (set getting in, 0x6167FA9 / 0x616B860, and kept as long as R_VEH
+// is, 0x6CCF7C), so the radio's off (E+0x3D7 0) is not heard: the station plays on. With the radio off, R_ON cleared
+// once stays clear (the latch only holds a 1). Owner = (t, owner, prio) of the entries we changed.
+#define CP_MAX 4
+static struct { uint64_t E, data; int n, added; uint32_t id[CP_MAX][3], orig[CP_MAX]; } g_cp;
+static int car_release(void) {   // our change of the vehicle's radio undone: 0 done / nothing to do, < 0 not (forgotten)
+    if (!g_cp.E) return 0;
+    uint64_t E = g_cp.E; int added = g_cp.added, n = g_cp.n; g_cp.E = 0;
+    struct { uint32_t cap, count; uint64_t data; } h;
+    if (r64(E) != EM_VEH_VT || rd(E + EM_ON_LIST, &h, sizeof h) || !h.data || h.count > 64) { L("vehicle radio: gone, nothing to give back"); return -2; }
+    uint32_t e[5];
+    if (added) {   // ours: on again (as it was), then out once the radio is on (count 0: the radio stays as it is)
+        if (h.count != 1 || h.data != g_cp.data || rd(h.data, e, sizeof e) || memcmp(e + 1, g_cp.id[0], 12)) return 0;
+        uint32_t one = 1; uint8_t on = 0;
+        if (wr(h.data, &one, 4)) return -3;
+        for (int i = 0; i < 40 && !on; i++) { struct timespec ts = { 0, 5000000 }; nanosleep(&ts, NULL); rd(E + EM_ON, &on, 1); }
+        if (on && !rd(E + EM_ON_LIST, &h, sizeof h) && h.count == 1 && h.data == g_cp.data && !rd(h.data, e, sizeof e) &&
+            !memcmp(e + 1, g_cp.id[0], 12)) { uint32_t z = 0; wr(E + EM_ON_LIST + 4, &z, 4); L("vehicle radio: given back (on, our request out)"); }
+        else L("vehicle radio: given back (on; our request left in: the radio did not update)");
+        return 0;
+    }
+    int k = 0;
+    for (uint32_t i = 0; i < h.count; i++) {
+        if (rd(h.data + i * 0x14ull, e, sizeof e)) return -3;
+        for (int j = 0; j < n; j++)
+            if (!memcmp(e + 1, g_cp.id[j], 12) && e[0] == 2 && g_cp.orig[j] != 2) { wr(h.data + i * 0x14ull, &g_cp.orig[j], 4); k++; }
+    }
+    L("vehicle radio: given back (%d request%s as the game had %s)", k, k == 1 ? "" : "s", k == 1 ? "it" : "them");
+    return 0;
+}
+int game_car_power(int on) {   // 0: the player's vehicle's radio off (0 = off and silent); 1: given back to the game
+    if (on) return car_release();
+    uint64_t V = g_radio ? veh_emitter(0) : 0;
     if (!V || r64(V) != EM_VEH_VT) return -2;
-    uint32_t v = on ? 1 : 2;
-    return req_top(V, EM_ON_LIST, &v, 4, 0x14, 4) < 0 ? -3 : 0;
+    if (g_cp.E && g_cp.E != V) car_release();   // another vehicle's: given back first
+    struct { uint32_t cap, count; uint64_t data; } h;
+    if (rd(V + EM_ON_LIST, &h, sizeof h) || !h.data || h.count > 64 || h.cap > 64) return -3;
+    uint32_t e[5], off = 2;
+    if (h.count) {
+        if (rd(h.data, e, sizeof e)) return -3;
+        if (g_cp.E != V || g_cp.added) { memset(&g_cp, 0, sizeof g_cp); g_cp.E = V; }
+        int j = 0;
+        while (j < g_cp.n && memcmp(e + 1, g_cp.id[j], 12)) j++;
+        if (j == g_cp.n) {   // a top entry not seen yet: kept (the oldest dropped when full)
+            if (j == CP_MAX) { memmove(g_cp.id, g_cp.id + 1, sizeof g_cp.id[0] * (CP_MAX - 1)); memmove(g_cp.orig, g_cp.orig + 1, sizeof g_cp.orig[0] * (CP_MAX - 1)); j--; }
+            else g_cp.n++;
+            memcpy(g_cp.id[j], e + 1, 12); g_cp.orig[j] = e[0];
+        }
+        g_cp.data = h.data;
+        if (e[0] != 2 && (wr(h.data, &off, 4) || r64(V + EM_ON_LIST + 8) != h.data)) return -3;
+    } else {
+        if (g_cp.E) car_release();
+        if (req_top(V, EM_ON_LIST, &off, 4, 0x14, 4) < 0 || rd(V + EM_ON_LIST, &h, sizeof h) || rd(h.data, e, sizeof e)) return -3;
+        memset(&g_cp, 0, sizeof g_cp); g_cp.E = V; g_cp.data = h.data; g_cp.added = 1; g_cp.n = 1; memcpy(g_cp.id[0], e + 1, 12);
+    }
+    for (int i = 0; i < 40; i++) {   // within a few frames: the radio off, then the latched flag cleared
+        uint8_t eon = 1, ron = 1; rd(V + EM_ON, &eon, 1); rd(g_radio + R_ON, &ron, 1);
+        if (!eon && !ron) { L("vehicle radio: off (E %llx)", (unsigned long long)V); return 0; }
+        if (!eon) { uint8_t z = 0; wr(g_radio + R_ON, &z, 1); }
+        struct timespec ts = { 0, 5000000 }; nanosleep(&ts, NULL);
+    }
+    uint8_t eon = 1; rd(V + EM_ON, &eon, 1);
+    L("vehicle radio: not off within 200 ms (on %u)", eon);
+    return -4;
 }
 
 // ---- the wheel's icons loaded without the wheel (scratch/icon-load-re.md) ----

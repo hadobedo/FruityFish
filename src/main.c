@@ -1188,6 +1188,8 @@ static int poll_game(void) {
             int on = pt_radio_on(); uint64_t tn = game_tuned();
             if (veh >= 0 && v != veh) {
                 carry = last_st; sw_t = t; tries = 0; L("follow: %s, carry %llx", v ? "in a vehicle" : "on foot", (unsigned long long)carry);
+                if (g_place_off) g_place_t = t;          // Off here too (on foot and in a vehicle): this radio off as well
+                if (!v && g_place_off) game_car_power(1);   // out: the vehicle's radio given back to the game
                 if (carry && carry != g_station) spk_hold(1);   // in / out with a game station: ours waits for it (a car radio
                                                                 // off when you get in is not "nothing playing")
             }
@@ -1201,10 +1203,11 @@ static int poll_game(void) {
                     if (!g_user_pause) { g_user_pause = 1; g_pause_hand = 1; apply_pause(); g_place_resume = 1; }
                     L("%s is set to Off: paused, its radio off", v ? "in a vehicle" : "on foot");
                 } else if (!off && g_place_off) {
-                    g_place_off = 0;
+                    g_place_off = 0; game_car_power(1);   // (the vehicle's radio given back, if we turned it off)
                     if (g_place_resume && g_user_pause) { g_user_pause = 0; g_pause_hand = 0; apply_pause(); L("%s: playing again", v ? "in a vehicle" : "on foot"); }
                     g_place_resume = 0;
                 }
+                if (g_place_off && !g_user_pause) game_car_power(1);   // Play while Off: the vehicle's radio given back
                 static double po_t;
                 if (g_place_off && g_user_pause && t - g_place_t < 3 && on && t - po_t > 0.3) {
                     po_t = t; carry = 0; if (!(v ? game_car_power(0) : game_foot_radio(0))) { if (!v) g_pause_off = 1; L("off here: the %s radio off", v ? "vehicle's" : "on-foot"); }
@@ -1449,6 +1452,7 @@ int main(void) {
     if (g_cover) cover_stop();
     pt_mute_list(0);
     game_foot_mix_restore();
+    game_car_power(1);   // the vehicle's radio as the game had it
     if (g_station) game_station_restore();
     notify("%s stopped", APP_NAME);
     L("stopped");

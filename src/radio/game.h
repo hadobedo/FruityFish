@@ -51,7 +51,7 @@ int   game_tune(int idx, int foot);
 uint64_t game_car_station(void);   // in a vehicle: the station its radio wants (0: none)
 int   game_foot_adopt(void);   // on foot: the game wheel's newer pick taken over as ours (1)
 int   game_overall_set(int v);   // the game's Overall level 0..10 (0 ok)
-int   game_car_power(int on);   // the vehicle radio on / off (0 ok)
+int   game_car_power(int on);   // 0: the vehicle's radio off, and silent (0 ok); 1: given back as the game had it
 int   game_prearm(uint64_t st, int veh);   // the radio not in use pre-tuned to st (1 written, 0 already there)
 int   game_follow(uint64_t st, int veh);
 void  game_icon_stat(void);   // diagnostics: the wheel rows' icons (loaded or not) and our icon requests
