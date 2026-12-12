@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3
+
+- Works with FruitBasket 0.2.3, which fixes saves failing to load. Update FruitBasket too: the station icons need it
+
 ## 0.2.2
 
 - **Dialogue, gunshots and other game sounds no longer get muffled while the radio plays on foot!** Toggle "Headphones muffle the game" in Settings if you want that effect back.

@@ -1637,13 +1637,24 @@ static void wheel_gate_out(void) {
 
 // ---- a script native through FruitBasket's script-thread hook (phoned's nt.asm NCREQ block) ----
 // Diagnostic for pedswap: handler fn(ctx) runs on the game's script thread; 0 ok (ret filled), < 0 failed.
-#define NC_REQ   0xE7C2E40ull
-#define NC_ARGC  0xE7C2E44ull
-#define NC_FN    0xE7C2E48ull
-#define NC_RET   0xE7C2E50ull
-#define NC_ARGS  0xE7C2650ull
+// The block's address is in phoned/ctl ("ctl <hex> <layout>", FruitBasket's proto.h FB_CTL_FILE). FruitBasket 0.2.3 moved
+// it: 0.2.2 and older had it at 0xE7C2000, which is the game's own memory (FruitBasket issue #8), and write no
+// phoned/ctl - so without it, no native calls at all.
+static uint64_t g_ctl;
+static uint64_t game_ctl(void) {
+    if (g_ctl) return g_ctl;
+    FILE *f = fopen("/data/fruitbasket/phoned/ctl", "r"); if (!f) return 0;
+    unsigned long long a = 0; if (fscanf(f, "ctl %llx", &a) != 1) a = 0; fclose(f);
+    return g_ctl = a;
+}
+#define NC_REQ   (game_ctl() + 0xe40)
+#define NC_ARGC  (game_ctl() + 0xe44)
+#define NC_FN    (game_ctl() + 0xe48)
+#define NC_RET   (game_ctl() + 0xe50)
+#define NC_ARGS  (game_ctl() + 0x650)
 int game_native(uint64_t fn, int argc, const uint64_t *args, uint64_t ret[3]) {
     if (argc < 0 || argc > 16 || !fn) return -1;
+    if (!game_ctl()) { static int said; if (!said++) L("native calls: off (no phoned/ctl: FruitBasket 0.2.3 or newer is needed)"); return -5; }
     uint32_t r = r32(NC_REQ);
     if (r == 1 || r == 2) return -2;            // one in flight
     uint64_t z[3] = {0};

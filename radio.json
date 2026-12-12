@@ -1,7 +1,7 @@
 {
   "slug": "fruityfish_radio",
   "name": "FruityMusic radio",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Plays your Jellyfin, Plex or local music on the GTA VI radio",
   "changes": "Game sounds no longer muffled on foot. DualSense fixes (TV bleed, crackle, drift, the pop getting in / out). Keeps playing after an update",
   "kind": "payload",
